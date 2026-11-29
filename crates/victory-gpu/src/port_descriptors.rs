@@ -3,7 +3,7 @@
 //! every changed heap page goes (`VICTORY_PORT_DESCRIPTORS=1`, off by
 //! default; read in [`on`]).
 //!
-//! What the title does (game_scarlett_master.exe; `victory-loader`'s
+//! What the title does (the target binary; `victory-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
 //! the memory of its frame allocator (image +0x4d9f400), which hands out the
 //! draws' and dispatches' descriptor tables and much else (constants, list
@@ -442,14 +442,15 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
-/// The runtime's own `memcpy` and `memmove` ([`import`]).
-static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The runtime's own `memcpy`, `memmove`, `memcpy_s`, `memmove_s`,
+/// `RtlCopyMemory`, and `RtlMoveMemory` ([`import`]).
+static REAL: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// Since the last line: the title's copies into the marked heap, records they marked.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
-/// the switch, its `memcpy` and `memmove` mark the view records they copy
+/// the switch, its memory copy functions mark the view records they copy
 /// into the heap (the fallback of run port2-2 found ~250 view records a
 /// frame on 16 pages that the six stores had not told of, the last writers
 /// of their blocks the runtime's `memcpy` among them).
@@ -457,25 +458,65 @@ pub fn import(name: &str, address: usize) -> usize {
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
         "memmove" => (1, shift as *const () as usize),
+        "memcpy_s" => (2, copy_s as *const () as usize),
+        "memmove_s" => (3, shift_s as *const () as usize),
+        "RtlCopyMemory" => (4, rtl_copy as *const () as usize),
+        "RtlMoveMemory" => (5, rtl_move as *const () as usize),
         _ => return address,
     };
-    if !on() {
+    if !on() || address == 0 || address == ours {
         return address;
     }
-    REAL[which].store(address, Relaxed);
+    let _ = REAL[which].compare_exchange(0, address, Release, Relaxed);
     ours
 }
 
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
+type CopyS = unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32;
+type RtlCopy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize);
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it asked for.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[0].load(Acquire)) }
 }
 
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[1].load(Acquire)) }
+}
+
+unsafe extern "system-unwind" fn copy_s(to: *mut u8, dst_size: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the host's `memcpy_s`, noted by `import` before the title ran.
+    let real: CopyS = unsafe { std::mem::transmute(REAL[2].load(Acquire)) };
+    let rc = unsafe { real(to, dst_size, from, n) };
+    if rc == 0 {
+        mark_copied_range(to, n);
+    }
+    rc
+}
+
+unsafe extern "system-unwind" fn shift_s(to: *mut u8, dst_size: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the host's `memmove_s`, noted by `import` before the title ran.
+    let real: CopyS = unsafe { std::mem::transmute(REAL[3].load(Acquire)) };
+    let rc = unsafe { real(to, dst_size, from, n) };
+    if rc == 0 {
+        mark_copied_range(to, n);
+    }
+    rc
+}
+
+unsafe extern "system-unwind" fn rtl_copy(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the host's `RtlCopyMemory`, noted by `import` before the title ran.
+    let real: RtlCopy = unsafe { std::mem::transmute(REAL[4].load(Acquire)) };
+    unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
+}
+
+unsafe extern "system-unwind" fn rtl_move(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the host's `RtlMoveMemory`, noted by `import` before the title ran.
+    let real: RtlCopy = unsafe { std::mem::transmute(REAL[5].load(Acquire)) };
+    unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
 }
 
 /// # Safety
@@ -486,6 +527,14 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
+    out
+}
+
+/// View records whose first word the copy into `[to, to + n)` may have left:
+/// the marking shared by all six copy wrappers.
+#[inline]
+fn mark_copied_range(to: *mut u8, n: usize) {
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
@@ -507,7 +556,6 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
             COPIES[1].fetch_add(marked, Relaxed);
         }
     }
-    out
 }
 
 /// Marks slot `slot` of the marked heap (in it: checked by the caller).

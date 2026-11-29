@@ -97,6 +97,19 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// Minimum indirect ambient floor for dark interiors and cutscenes
+/// (`VICTORY_AMBIENT_FLOOR=<float>`, e.g. `0.22`; unset or 0: off).
+fn ambient_floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
@@ -376,7 +389,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     float3 found;
-    if (constant > 0.0) {
+    if (constant > 0.0 && level == 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
         light[p] = pack(found);
         return;
@@ -403,9 +416,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float found_luma = dot(found, LUMA);
+    if (found_luma > 3.0) found *= 3.0 / found_luma;
+    if (constant > 0.0) {
+        found = max(found, float3(1.0, 0.98, 0.94) * constant * open);
+    }
     float3 was = unpack(light[p]);
-    // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
+    // Filter magenta/violet garbage probes left by uninitialized memory on AMD.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -548,13 +567,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let (level, constant) = match set() {
         Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
+        Set::Estimate(level) => (level, ambient_floor()),
         Set::Constant(level) => (0.0, level),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    if role != Role::Radiance && level > 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && (level == 0.0 || air() == 0.0) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -610,7 +629,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if level > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }

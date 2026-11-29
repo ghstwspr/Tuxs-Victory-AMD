@@ -49,6 +49,7 @@ tempfile.workspace = true
 # The scripted keys alone (VICTORY_KEYS), without the rest of the debugging
 # switches: for measuring a build without them unattended.
 keys = []
+mimalloc = ["victory-gpu/mimalloc"]
 # Debugging switches (scripted keys and the like).
 diagnostics = [
     "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",

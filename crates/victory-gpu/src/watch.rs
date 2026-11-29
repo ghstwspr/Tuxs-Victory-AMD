@@ -807,27 +807,26 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    ask_ahead_held(ranges, false);
+    ask_ahead_held(ranges.iter().copied(), false);
 }
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
-fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+fn ask_ahead_held(ranges: impl Iterator<Item = (usize, usize)>, held: bool) {
+    // The submission's one asking stands ([`ask_once`]): do not allocate or
+    // sort a second plan; ranges it does not cover are left to `writes`.
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .map(|(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
@@ -1094,7 +1093,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts.
     let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
+    ask_ahead_held(ranges.iter().copied(), true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
     spent.end();
@@ -2214,6 +2213,7 @@ fn placeholders_cut(map: &mut std::collections::BTreeMap<usize, usize>, from: us
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    forget_holes(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2894,7 +2894,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
+            uncommitted_until = uncommitted_end_cached(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -3329,6 +3329,89 @@ fn region_at(block: usize) -> (usize, bool) {
     }
     let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).div_ceil(BLOCK);
     (end, info.State == MEM_COMMIT)
+}
+
+/// Holes asked about (`VICTORY_HOLES_ONCE=<frames>`): by first block, the
+/// hole's end ([`uncommitted_end`]) and the frame it was asked in; no two
+/// overlap. Under Wine every question walks the region page by page with the
+/// process's memory lock held, and the title's streaming pools leave holes
+/// that refreshes ask about thousands of times a frame. What the runtime
+/// maps, unmaps or commits forgets the holes it touches; a commit it is not
+/// told of shows that many frames later at most.
+static HOLES_ASKED: Mutex<std::collections::BTreeMap<usize, (usize, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// [`uncommitted_end`], or the answer for the hole holding `block` from fewer
+/// than [`holes_once`] frames ago.
+fn uncommitted_end_cached(block: usize) -> usize {
+    let frames = holes_once();
+    if frames == 0 {
+        return uncommitted_end(block);
+    }
+    let frame = crate::frame::current();
+    {
+        let holes = HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, &(end, at))) = holes.range(..=block).next_back()
+            && block < end
+            && frame.saturating_sub(at) < frames
+        {
+            return end;
+        }
+    }
+    let end = uncommitted_end(block);
+    if end > block {
+        let mut holes = HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        forget_holes_in(&mut holes, block, end);
+        holes.insert(block, (end, frame));
+    }
+    end
+}
+
+/// How many frames a hole's answer stands (`VICTORY_HOLES_ONCE=<frames>`,
+/// 30 unless given; 0: asked every time, as before).
+fn holes_once() -> u64 {
+    // (Tests map and free memory with no word to the runtime.)
+    if cfg!(test) {
+        return 0;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HOLES_ONCE") {
+        return if on { 30 } else { 0 };
+    }
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_HOLES_ONCE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30)
+    })
+}
+
+/// What the runtime maps, unmaps or commits at `[at, at + len)`: the answers
+/// for holes there no longer stand.
+fn forget_holes(at: usize, len: usize) {
+    forget_holes_in(
+        &mut HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()),
+        at / BLOCK,
+        at.saturating_add(len).div_ceil(BLOCK),
+    );
+}
+
+/// Takes the holes overlapping blocks `[first, last)` out of `holes`.
+fn forget_holes_in(
+    holes: &mut std::collections::BTreeMap<usize, (usize, u64)>,
+    first: usize,
+    last: usize,
+) {
+    let before = holes
+        .range(..first)
+        .next_back()
+        .filter(|(_, (end, _))| *end > first)
+        .map(|(&start, _)| start);
+    let inside: Vec<usize> = holes.range(first..last).map(|(&start, _)| start).collect();
+    for start in before.into_iter().chain(inside) {
+        holes.remove(&start);
+    }
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
@@ -3852,6 +3935,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    forget_holes(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3862,6 +3946,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    forget_holes(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4187,6 +4272,18 @@ mod parts_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn forgetting_takes_only_the_holes_touched() {
+        let mut holes: std::collections::BTreeMap<usize, (usize, u64)> =
+            [(10, (20, 0)), (30, (40, 0)), (50, (60, 0))].into();
+        forget_holes_in(&mut holes, 15, 16);
+        assert_eq!(holes.keys().copied().collect::<Vec<_>>(), [30, 50]);
+        forget_holes_in(&mut holes, 40, 50);
+        assert_eq!(holes.keys().copied().collect::<Vec<_>>(), [30, 50]);
+        forget_holes_in(&mut holes, 39, 51);
+        assert!(holes.is_empty());
+    }
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
