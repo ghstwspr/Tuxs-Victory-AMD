@@ -60,19 +60,29 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Embedded Rockstar shader symbol name (`CS_*`, `PS_*`, `VS_*`, `MS_*`, `AS_*`), if present.
+    #[cfg(windows)]
+    pub(crate) symbol: Option<String>,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
-    /// Its part in the light probe (`crate::lightprobe`).
+    /// Serves rays that do not run (`CS_ScreenProbes_ActivateRays`, belobug 6986a57).
     #[cfg(windows)]
-    pub(crate) probe: Option<crate::lightprobe::Role>,
+    pub(crate) idle_without_rays: bool,
+    /// `PS_CalculateExposure` pixel shader (exposure metering / adaptation output).
+    #[cfg(windows)]
+    pub(crate) is_exposure: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(windows)]
+        if let Some(sym) = &self.symbol {
+            return write!(f, "{} {} ({})", self.stage, sym, self.hash);
+        }
         write!(f, "{} {}", self.stage, self.hash)
     }
 }
@@ -88,8 +98,7 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
 /// last save wrote.
-#[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn kept() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -103,6 +112,84 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Whether a container's program only makes sense with the title's rays,
+/// which do not run unless `VICTORY_BVH_BUILDER=1` (escape hatch:
+/// `VICTORY_KEEP_ACTIVATE_RAYS=1`).
+///
+/// After belobug 6986a57 (GPL-3.0-or-later): `CS_ScreenProbes_ActivateRays`
+/// costs ~11.9 ms/frame on RX 6800 at native 4K and without RT rays corrupts
+/// lighting, shadows and reflections.
+#[cfg(windows)]
+fn is_activate_rays(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Optional comma-separated compute shader name substrings to skip at runtime
+/// (`VICTORY_SKIP_COMPUTE_NAMES=...`) for fast A/B profiling without rebuilds.
+#[cfg(windows)]
+fn skipped_compute_name(container: &[u8]) -> Option<&'static str> {
+    static PATTERNS: OnceLock<Vec<String>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_COMPUTE_NAMES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    for pat in patterns {
+        let bytes = pat.as_bytes();
+        if container.windows(bytes.len()).any(|w| w == bytes) {
+            return Some(pat.as_str());
+        }
+    }
+    None
+}
+
+/// Extracts the first Rockstar shader symbol name (`CS_*`, `PS_*`, `VS_*`, `MS_*`, `AS_*`, `GS_*`)
+/// embedded in a shader container, for GPU profiler & hot-shader identification.
+#[cfg(windows)]
+fn embedded_shader_name(bytes: &[u8]) -> Option<String> {
+    for prefix in [b"CS_" as &[u8], b"PS_", b"VS_", b"MS_", b"AS_", b"GS_", b"DS_", b"HS_"] {
+        if let Some(pos) = bytes.windows(prefix.len()).position(|w| w == prefix) {
+            let tail = &bytes[pos..];
+            let len = tail
+                .iter()
+                .take(128)
+                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                .count();
+            if len > prefix.len() {
+                return std::str::from_utf8(&tail[..len]).ok().map(str::to_owned);
+            }
+        }
+    }
+    None
+}
+
+/// One-shot name logging for the top measured RX 6800 4K compute shaders
+/// (zero per-frame overhead: runs only once at shader registration).
+#[cfg(windows)]
+fn log_hot_compute_name(hash: &str, bytes: &[u8]) {
+    const HOT: &[&str] = &[
+        "39f0e9aeb156a61c",
+        "5cf00dc39042edaf",
+        "bc6ca78d5425c179",
+        "0a5ecfee6b79e13b",
+        "df11dcd012cd7382",
+        "f0c91b4d2578f5bf",
+        "4a05640ec16718ad",
+        "03c01507703d7449",
+        "982f3cccd5c04294",
+        "ce30cb330ef34306",
+    ];
+    if HOT.contains(&hash) {
+        let name = embedded_shader_name(bytes).unwrap_or_else(|| "<unnamed>".to_owned());
+        tracing::info!(hash, name = %name, size = bytes.len(), "hot compute shader identified");
+    }
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -113,14 +200,38 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            #[cfg(windows)]
+            let symbol = embedded_shader_name(bytes);
+            #[cfg(windows)]
+            let idle_without_rays = stage == "compute" && (is_activate_rays(bytes) || {
+                if let Some(pat) = skipped_compute_name(bytes) {
+                    let sym = symbol.as_deref().unwrap_or("<unnamed>");
+                    tracing::info!(hash = %hash, pattern = pat, name = %sym, "compute shader marked skipped by VICTORY_SKIP_COMPUTE_NAMES");
+                    true
+                } else {
+                    false
+                }
+            });
+            #[cfg(windows)]
+            if stage == "compute" {
+                log_hot_compute_name(&hash, bytes);
+            }
+            #[cfg(windows)]
+            let is_exposure = stage == "pixel"
+                && symbol.as_deref().is_some_and(|s| s.contains("PS_CalculateExposure"));
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
+                #[cfg(windows)]
+                symbol,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
-                probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                idle_without_rays,
+                #[cfg(windows)]
+                is_exposure,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -158,14 +269,23 @@ impl Shader {
                     translate(&self.container)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.dxil`), by the hash crash reports name it with.
+                // Optional `VICTORY_SHADER_SAVE_HASHES=h1,h2,...` saves only matching hashes.
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    let allow = match std::env::var("VICTORY_SHADER_SAVE_HASHES") {
+                        Ok(list) if !list.trim().is_empty() => {
+                            list.split(',').any(|h| h.trim().eq_ignore_ascii_case(&self.hash))
+                        }
+                        _ => true,
+                    };
+                    if allow {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
                 }
                 if let Ok(t) = &done {
@@ -215,24 +335,12 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    let (stores, stores_by_address) = if programs.is_empty() {
-        (true, true)
-    } else {
-        let (mut any, mut by_addr) = (false, false);
-        for program in &programs {
-            let (s, a) = analyze_stores(program);
-            any |= s;
-            by_addr |= a;
-            if any && by_addr {
-                break;
-            }
-        }
-        (any, by_addr)
-    };
+    let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -324,13 +432,103 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1")) && is_builder(this)
+}
+
+/// Whether a compute container is one of the title's `bvh_skinning` programs,
+/// which pose every animated mesh (and its motion) once more only for the
+/// ray-tracing structures (`CSComputeSkinning*`). Visible skinning uses
+/// `CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*` and `computeclothSkinning`.
+#[cfg(windows)]
+fn skins_for_rays(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"CSComputeSkinning";
+    bytes.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Dispatches left out by [`skips_rt_skin`] since the last look.
+#[cfg(windows)]
+pub(crate) static RT_SKIN_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether RT-only skinning passes are skipped (`VICTORY_RT_SKIN_SKIP=0` to run;
+/// automatically disabled when `VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+fn rt_skin_skip_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RT_SKIN_SKIP").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
+        if on {
+            tracing::info!(
+                "skipping RT-only CSComputeSkinning* passes while BVH builder is off (VICTORY_RT_SKIN_SKIP=0 to run)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a dispatch of `this` is left out because it only feeds the
+/// ray-tracing structures while the BVH builder is off.
+#[cfg(windows)]
+pub(crate) fn skips_rt_skin(this: This) -> bool {
+    let skips = !this.is_null() && pipeline(this).rt_skin && rt_skin_skip_on();
+    if skips {
+        RT_SKIN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    skips
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// Whether `this` is a screen-probe ray-activation pipeline that should be
+/// skipped when ray tracing (`VICTORY_BVH_BUILDER=1`) is off.
+/// Set `VICTORY_KEEP_ACTIVATE_RAYS=1` to force it to run.
+#[cfg(windows)]
+pub(crate) fn is_idle_without_rays(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    if !p.idle_without_rays {
+        return false;
+    }
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("VICTORY_KEEP_ACTIVATE_RAYS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    if builder_runs() {
+        return false;
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+        tracing::info!(?hashes, "skipping CS_ScreenProbes_ActivateRays while ray tracing is off (belobug 6986a57)");
+    }
+    true
+}
+
+/// Whether `this` matches a live `skip_compute` substring in `victory_live.cfg`
+/// (single relaxed atomic fast-path when unset).
+#[cfg(windows)]
+pub(crate) fn is_live_skipped(this: This) -> bool {
+    let epoch = crate::livecfg::extra_skip_gen();
+    if epoch == 0 || this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    let cached = p.live_skip_cache.load(std::sync::atomic::Ordering::Relaxed);
+    if (cached >> 1) == epoch {
+        return (cached & 1) != 0;
+    }
+    let skipped = crate::livecfg::matches_extra_skip(
+        p.shaders.iter().filter_map(|s| s.symbol.as_deref()),
+    );
+    p.live_skip_cache
+        .store((epoch << 1) | u64::from(skipped), std::sync::atomic::Ordering::Relaxed);
+    skipped
 }
 
 /// A stage of the builder was dropped after all: none runs for the rest of
@@ -388,36 +586,42 @@ pub(crate) fn builder_runs() -> bool {
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
 #[cfg(windows)]
-fn analyze_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
+fn stores(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return (true, true);
+        return true;
     };
-    let mut any_store = false;
-    for i in &code {
+    code.iter().any(|i| {
         let name = i.name();
         match i.encoding {
-            Encoding::Flat | Encoding::Global => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
-                    return (true, true);
-                }
-            }
-            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem => {
-                if !any_store
-                    && name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-                {
-                    any_store = true;
-                }
-            }
-            Encoding::Sop1 => {
-                if !any_store && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
-                    any_store = true;
-                }
-            }
-            _ => {}
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
         }
-    }
-    (any_store, false)
+    })
+}
+
+/// Whether a console program can store to memory through raw addresses
+/// (`crate::memory`): a flat or global store or atomic, or code that does
+/// not decode. The programs that only walk ray-tracing structures do not,
+/// whatever they store through views.
+#[cfg(windows)]
+fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        matches!(i.encoding, Encoding::Flat | Encoding::Global)
+            && i.name()
+                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    })
 }
 
 #[repr(C)]
@@ -435,6 +639,15 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the title's RT-only `CSComputeSkinning*` passes ([`skins_for_rays`]).
+    #[cfg(windows)]
+    rt_skin: bool,
+    /// Skipped when ray tracing is off (`CS_ScreenProbes_ActivateRays`).
+    #[cfg(windows)]
+    idle_without_rays: bool,
+    /// Cached `(livecfg_gen << 1) | skipped` for zero-overhead live `skip_compute`.
+    #[cfg(windows)]
+    live_skip_cache: std::sync::atomic::AtomicU64,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -458,7 +671,11 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        #[cfg(windows)]
+        let name = shader.symbol.as_deref().unwrap_or("");
+        #[cfg(not(windows))]
+        let name = "";
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, name, "first bind");
     }
 }
 
@@ -585,7 +802,15 @@ fn hand_out(
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    let idle_without_rays = shaders.iter().any(|s| s.idle_without_rays);
+    #[cfg(windows)]
+    let rt_skin = shaders
+        .iter()
+        .any(|s| s.stage == "compute" && skins_for_rays(&s.container));
+    #[cfg(windows)]
+    if !(idle_without_rays && !builder_runs()) && !(rt_skin && rt_skin_skip_on()) {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -602,6 +827,12 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_skin,
+        #[cfg(windows)]
+        idle_without_rays,
+        #[cfg(windows)]
+        live_skip_cache: std::sync::atomic::AtomicU64::new(0),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -777,6 +1008,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -923,5 +1156,21 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activate_rays_detected_and_named() {
+        let blob = b"\0\0CS_ScreenProbes_ActivateRays_d60186e6_Wrapped\0junk";
+        assert!(is_activate_rays(blob));
+        assert_eq!(
+            embedded_shader_name(blob).as_deref(),
+            Some("CS_ScreenProbes_ActivateRays_d60186e6_Wrapped")
+        );
+        assert!(!is_activate_rays(b"CS_ScreenProbes_TemporalResolve_a911b49c"));
+        assert_eq!(
+            embedded_shader_name(b"xxCS_GenerateShadowMasks_Checkerboard_NoHair\0").as_deref(),
+            Some("CS_GenerateShadowMasks_Checkerboard_NoHair")
+        );
     }
 }

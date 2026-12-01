@@ -111,10 +111,53 @@ fn find_enable(base: usize) -> Option<usize> {
 /// What happened, for the log.
 pub(crate) enum Installed {
     Off,
-    Done(usize),
+    Done(usize, bool),
     NotFound,
     Unexpected([u8; REPLACED]),
     Failed(&'static str),
+}
+
+/// Reads `TEB->TlsSlots[slot]` directly via `gs:[0x1480 + slot * 8]` on x86-64.
+/// Only used after [`verify_teb_slot`] confirms the offset matches `TlsSetValue`.
+#[cfg(target_arch = "x86_64")]
+unsafe fn read_teb_tls_slot(slot: u32) -> *mut u8 {
+    let off = 0x1480u64 + (slot as u64) * 8;
+    let val: usize;
+    // SAFETY: x86-64 Windows/Wine TEB lives at GS base; caller ensures `slot < 64`.
+    unsafe {
+        std::arch::asm!(
+            "mov {val}, gs:[{off}]",
+            off = in(reg) off,
+            val = out(reg) val,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    val as *mut u8
+}
+
+/// Confirms `gs:[0x1480 + slot * 8]` aliases `TlsSetValue(slot, ...)` on this OS/Wine.
+fn verify_teb_slot(slot: u32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if slot >= 64 {
+            return false;
+        }
+        let sentinel = 0x5a5a_1234_usize as *mut u8;
+        // SAFETY: `slot` was just allocated by `TlsAlloc` and no other thread uses it yet.
+        unsafe {
+            if TlsSetValue(slot, sentinel) == 0 {
+                return false;
+            }
+            let got = read_teb_tls_slot(slot);
+            TlsSetValue(slot, std::ptr::null_mut());
+            got == sentinel
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = slot;
+        false
+    }
 }
 
 /// Puts the jump in; call first thing in `main`, before other threads of
@@ -160,10 +203,37 @@ pub(crate) fn install() -> Installed {
     unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), tramp, copy.len()) };
     ORIGINAL.store(tramp as usize, Ordering::Relaxed);
 
-    // jmp [rip]; dq once_per_thread
+    // When `slot < 64` and `gs:[0x1480 + slot * 8]` is self-verified, place a
+    // 4-instruction inline TEB fast-path at `tramp + 64` that skips `TlsGetValue`
+    // (no IAT DLL call, no LastError write, no stack frame, no shared global load):
+    //   mov rax, qword gs:[0x1480 + slot * 8]
+    //   test rax, rax
+    //   jz +1
+    //   ret
+    //   jmp [rip]; dq once_per_thread
+    let teb_fast = verify_teb_slot(slot);
+    let target: u64 = if teb_fast {
+        let disp = 0x1480u32 + slot * 8;
+        let mut fast = [0u8; 29];
+        fast[..5].copy_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0x25]);
+        fast[5..9].copy_from_slice(&disp.to_le_bytes());
+        fast[9..15].copy_from_slice(&[0x48, 0x85, 0xc0, 0x74, 0x01, 0xc3]);
+        fast[15..21].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        fast[21..29].copy_from_slice(&(once_per_thread as *const () as u64).to_le_bytes());
+        // SAFETY: `tramp` is a 4096-byte RWX page; `copy` occupies `< 48` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(fast.as_ptr(), tramp.add(64), fast.len());
+            FlushInstructionCache(-1, tramp.add(64), fast.len());
+            tramp.add(64) as u64
+        }
+    } else {
+        once_per_thread as *const () as u64
+    };
+
+    // jmp [rip]; dq target
     let mut jump = [0u8; 14];
     jump[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
-    jump[6..].copy_from_slice(&(once_per_thread as *const () as u64).to_le_bytes());
+    jump[6..].copy_from_slice(&target.to_le_bytes());
     let mut old = 0;
     // SAFETY: `enable`'s first bytes, checked above; restored protection
     // after. No thread runs them while they change: installed before ours
@@ -176,15 +246,16 @@ pub(crate) fn install() -> Installed {
         VirtualProtect(enable as *mut u8, jump.len(), old, &mut old);
         FlushInstructionCache(-1, enable as *const u8, jump.len());
     }
-    Installed::Done(enable - base)
+    Installed::Done(enable - base, teb_fast)
 }
 
 /// One line for the log about [`install`]'s outcome.
 pub(crate) fn say(done: &Installed) {
     match done {
         Installed::Off => tracing::info!("thread locals: std's per-access guard kept (VICTORY_FAST_TLS=0)"),
-        Installed::Done(rva) => {
-            tracing::info!("thread locals: std's guard runs once per thread (enable at +{rva:#x}; VICTORY_FAST_TLS=0: every access)")
+        Installed::Done(rva, teb_fast) => {
+            let mode = if *teb_fast { ", inline TEB fast-path" } else { "" };
+            tracing::info!("thread locals: std's guard runs once per thread (enable at +{rva:#x}{mode}; VICTORY_FAST_TLS=0: every access)")
         }
         Installed::NotFound => tracing::warn!("thread locals: std's guard not found by name, left as it is"),
         Installed::Unexpected(b) => tracing::warn!("thread locals: std's guard starts unexpectedly ({b:02x?}), left as it is"),

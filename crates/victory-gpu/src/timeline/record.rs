@@ -331,9 +331,8 @@ pub(crate) fn polled(at: usize, value: u64) {
     });
 }
 
-/// Threads of the title's that submit or present (and ours that prepares
-/// submissions, `crate::queue::behind`).
-static TITLES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// Threads of the title's that submit or present.
+static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]
@@ -351,47 +350,6 @@ pub(crate) fn title_thread() {
     }
 }
 
-/// Words of a sampled thread's stack read, at most.
-const STACK_WORDS: usize = 4096;
-
-/// `thread`'s own stack, from its limit to its top (its TEB's `StackLimit`
-/// and `StackBase`), if it can be asked. A thread may run on a stack of its
-/// own making (the title's), elsewhere: then this says nothing of it.
-fn stack_of(thread: *mut std::ffi::c_void) -> Option<(usize, usize)> {
-    #[repr(C)]
-    struct Basic {
-        exit: i32,
-        teb: usize,
-        client: [usize; 2],
-        affinity: usize,
-        priority: i32,
-        base_priority: i32,
-    }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQueryInformationThread(
-            thread: *mut std::ffi::c_void,
-            class: i32,
-            out: *mut std::ffi::c_void,
-            len: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
-    let mut basic: Basic = Basic { exit: 0, teb: 0, client: [0; 2], affinity: 0, priority: 0, base_priority: 0 };
-    // SAFETY: a thread handle of ours; the out structure is
-    // THREAD_BASIC_INFORMATION's layout and size.
-    let status = unsafe {
-        NtQueryInformationThread(thread, 0, (&raw mut basic).cast(), size_of::<Basic>() as u32, std::ptr::null_mut())
-    };
-    if status != 0 || basic.teb == 0 {
-        return None;
-    }
-    // SAFETY: a live TEB of this process; NT_TIB.StackBase and StackLimit
-    // are its second and third words.
-    let (top, limit) = unsafe { (((basic.teb + 8) as *const usize).read_volatile(), ((basic.teb + 16) as *const usize).read_volatile()) };
-    (top != 0 && limit < top).then_some((limit, top))
-}
-
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
@@ -399,7 +357,7 @@ fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
     };
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
@@ -415,9 +373,7 @@ fn sample() {
                 Some(o) => o.1,
                 None => {
                     // SAFETY: a thread of our own process.
-                    let handle = unsafe {
-                        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, 0, id)
-                    };
+                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
                     open.push((id, handle));
                     handle
                 }
@@ -425,13 +381,11 @@ fn sample() {
             if thread.is_null() {
                 continue;
             }
-            let mut words = [0usize; STACK_WORDS];
-            let own = stack_of(thread);
+            let mut words = [0usize; 64];
             // SAFETY: zeroed is a valid CONTEXT; the thread is another one of
             // this process and runs on before anything here allocates or
-            // locks; its stack is read from its pointer up, to the end of
-            // that page, or on its own stack up to [`STACK_WORDS`] words of
-            // it ([`stack_of`]).
+            // locks; its stack is read from its pointer to the end of that
+            // page alone.
             let at = unsafe {
                 let mut context = Aligned(std::mem::zeroed());
                 context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
@@ -441,13 +395,7 @@ fn sample() {
                 let known = GetThreadContext(thread, &mut context.0) != 0;
                 if known {
                     let sp = context.0.Rsp as usize & !7;
-                    // On its own stack: what lies above the pointer is all
-                    // there. Elsewhere: that page alone, as before.
-                    let end = match own {
-                        Some((limit, top)) if limit <= sp && sp < top => top.min(sp + 8 * STACK_WORDS),
-                        _ => (sp | 0xfff) + 1,
-                    };
-                    let n = (end - sp) / 8;
+                    let n = ((sp | 0xfff) + 1 - sp) / 8;
                     for (i, word) in words.iter_mut().enumerate().take(n) {
                         *word = (sp as *const usize).add(i).read_volatile();
                     }
@@ -459,18 +407,8 @@ fn sample() {
             // What lies near the instruction may be a return address; where
             // the instruction is the system's, all of it may tell something.
             let mut frames = [0usize; DEPTH];
-            // (And what lies in our own image: return addresses into it from
-            // the system's code, which lies elsewhere under Wine, 0x6f...)
-            // At most 6 near the instruction, the rest of them ours.
-            let ours = sample as *const () as usize;
-            let in_ours = |w: usize| w.abs_diff(ours) < 0x1000_0000;
-            let near = words
-                .iter()
-                .copied()
-                .filter(|&w| w != 0 && !in_ours(w) && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000))
-                .take(if in_ours(at) { DEPTH } else { 6 });
-            let mine = words.iter().copied().filter(|&w| in_ours(w));
-            for (frame, word) in frames.iter_mut().zip(near.chain(mine)) {
+            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
+            for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));

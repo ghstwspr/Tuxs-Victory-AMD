@@ -174,9 +174,6 @@ impl Player {
                 code.GetBufferPointer().cast::<u8>(),
                 code.GetBufferSize(),
             );
-            // Not the blob: under Wine the host refuses the signature inside
-            // it (E_FAIL), while a description read from the source's `RS`
-            // and serialized here works, as the title's own signatures do.
             let root: ID3D12RootSignature = crate::rootstring::make(&self.device, SOURCE)?;
             let pso =
                 self.device

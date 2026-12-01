@@ -17,20 +17,11 @@
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(windows)]
-mod lightprobe;
-#[cfg(windows)]
-mod texlate;
-#[cfg(windows)]
-mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
-mod wc;
-#[cfg(windows)]
-mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -42,14 +33,25 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
-#[cfg(windows)]
-pub mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
+mod heap_worker;
+#[cfg(windows)]
 mod host;
+
+/// Initializes the shared host GPU before the title starts.
+#[cfg(windows)]
+pub fn init_host() -> Result<(), String> {
+    host::init_host()
+}
+/// True while the in-game F1 AMD settings overlay is open so HLE keyboard
+/// input does not leak into the title.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -64,7 +66,11 @@ pub mod port_descriptors;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod launch;
 pub mod list;
+#[cfg(windows)]
+mod livecfg;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -76,6 +82,8 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+#[cfg(windows)]
+pub(crate) mod query_real;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -111,9 +119,14 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+pub(crate) mod vrs;
+#[cfg(windows)]
 mod watch;
+mod wc;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod texstore;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -137,12 +150,25 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
-pub use port::title_memory_private_port;
 pub use wc::title_memory_protection;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_placeholder_reserved,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_reading_now_range, title_memory_reading_range, title_memory_remapped,
+    title_memory_remapping, title_memory_remapping_range, title_memory_splitting,
+    title_memory_unmapping, title_memory_written, title_placeholder_reserved,
     writing as kernel_will_write,
 };
+
+/// Buffers [`descriptor::host::remapped`] notes on this thread into one queue
+/// lock acquisition at the end (`VICTORY_MAP_ONCE`, PR #3850).
+pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    {
+        descriptor::host::remapped_gathered(f)
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}

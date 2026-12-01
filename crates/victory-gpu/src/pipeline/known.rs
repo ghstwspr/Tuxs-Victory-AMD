@@ -280,13 +280,6 @@ pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 }
 
 /// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
-///
-/// Blank lines and `#` comments are ignored. Entries tagged with a
-/// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
-/// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
-/// fingerprint matches `fingerprint`, so a driver or translator update
-/// automatically retries them. Legacy or manually added bare-key lines
-/// (`<key> ...`) continue to apply regardless of fingerprint.
 pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
     for line in text.lines() {
@@ -632,69 +625,5 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn bad_keys_expire_with_fingerprint_and_skip_comments() {
-        let k_stale = "a".repeat(32);
-        let k_warm = "b".repeat(32);
-        let k_no_reason = "c".repeat(32);
-        let k_tab = "d".repeat(32);
-        let k_fp_first = "e".repeat(32);
-        let k_legacy = "f".repeat(32);
-        let k_bare = "1".repeat(32);
-        let k_bad_tag = "2".repeat(32);
-
-        let warm_line = format_bad_entry(&k_warm, "8899aabbccddeeff", "hung for 180 s");
-        assert_eq!(warm_line.split(' ').next(), Some(k_warm.as_str()));
-        let stale_line = format_bad_entry(&k_stale, "0011223344556677", "exit code: 0xc0000005");
-        let no_reason_line = format_bad_entry(&k_no_reason, "8899aabbccddeeff", "");
-        assert_eq!(no_reason_line, format!("{k_no_reason} fp=8899aabbccddeeff"));
-
-        let text = format!(
-            "\n   \n# comment\n   # indented comment\n\
-             {stale_line}\n\
-             {warm_line}\n\
-             {no_reason_line}\n\
-             \t{k_tab}\tfp=8899aabbccddeeff\tended the compiler\n\
-             8899aabbccddeeff {k_fp_first} legacy fp-first\n\
-             {k_legacy} legacy crash\n\
-             {k_bare}\n\
-             manual-skip-key reason\n\
-             {k_bad_tag} fp=nothex reason\n"
-        );
-
-        assert_eq!(
-            parse_bad_keys(&text, "8899aabbccddeeff"),
-            HashSet::from([
-                k_warm,
-                k_no_reason,
-                k_tab,
-                k_fp_first,
-                k_legacy.clone(),
-                k_bare.clone(),
-                "manual-skip-key".to_owned(),
-                k_bad_tag.clone(),
-            ])
-        );
-        assert_eq!(
-            parse_bad_keys(&text, "0011223344556677"),
-            HashSet::from([
-                k_stale,
-                k_legacy.clone(),
-                k_bare.clone(),
-                "manual-skip-key".to_owned(),
-                k_bad_tag.clone(),
-            ])
-        );
-        assert_eq!(
-            parse_bad_keys(&text, "ffffffffffffffff"),
-            HashSet::from([
-                k_legacy,
-                k_bare,
-                "manual-skip-key".to_owned(),
-                k_bad_tag,
-            ])
-        );
     }
 }

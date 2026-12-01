@@ -29,7 +29,6 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -116,7 +115,26 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Parts of [`READ_BACKS`]: textures shaders wrote that the title reads
+    /// (`texback::land`), buffer read-backs (map and copy into title memory),
+    /// and the flight's card plan and own work told done.
+    pub(crate) const RB_TEXTURES: usize = 26;
+    pub(crate) const RB_BUFFERS: usize = 27;
+    pub(crate) const RB_DONE: usize = 28;
+    /// Counts for those: texture read-backs landed, buffer read-backs and
+    /// their bytes.
+    pub(crate) const RB_TEXTURE_COUNT: usize = 29;
+    pub(crate) const RB_BUFFER_COUNT: usize = 30;
+    pub(crate) const RB_BUFFER_BYTES: usize = 31;
+    /// Writing texture read-backs into title memory (`texback::write`, on
+    /// its own thread unless `VICTORY_TEXBACK_ASYNC=0`): waiting for the
+    /// locks against mapping changes, the work after, read-backs written,
+    /// and those replaced by a newer one before they were.
+    pub(crate) const TB_WAIT: usize = 32;
+    pub(crate) const TB_WORK: usize = 33;
+    pub(crate) const TB_WRITTEN: usize = 34;
+    pub(crate) const TB_REPLACED: usize = 35;
+    pub(crate) const COUNT: usize = 36;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -174,6 +192,25 @@ pub(crate) fn log(frames: f64) {
         ms(stat::REST),
     );
     tracing::info!(
+        "read-backs and lists per frame: textures shaders wrote {:.2} ms ({:.1} landed), buffer read-backs {:.2} ms \
+         ({:.1} of them, {:.2} MB), card plans and own work done {:.2} ms",
+        ms(stat::RB_TEXTURES),
+        s[stat::RB_TEXTURE_COUNT],
+        ms(stat::RB_BUFFERS),
+        s[stat::RB_BUFFER_COUNT],
+        mb(s[stat::RB_BUFFER_BYTES]),
+        ms(stat::RB_DONE),
+    );
+    tracing::info!(
+        "texture read-backs written per frame (VICTORY_TEXBACK_ASYNC={}): {:.1}, {:.1} replaced by a newer one first; \
+         waiting for the mapping locks {:.2} ms, tiling and writing {:.2} ms",
+        u8::from(std::env::var_os("VICTORY_TEXBACK_ASYNC").is_none_or(|v| v != "0")),
+        s[stat::TB_WRITTEN],
+        s[stat::TB_REPLACED],
+        ms(stat::TB_WAIT),
+        ms(stat::TB_WORK),
+    );
+    tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
@@ -204,16 +241,14 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
-    next: AtomicUsize,
-    stop: AtomicBool,
 }
 
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
+    next: usize,
     count: usize,
-    generation: u64,
-    /// Helpers inside a batch.
+    /// Helpers inside a call.
     running: usize,
     panicked: bool,
 }
@@ -232,13 +267,11 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, count: 0, generation: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
-            next: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -255,45 +288,24 @@ impl Pool {
     }
 
     fn help(&self) {
-        let mut last_gen = 0u64;
+        // (The thread that calls `each` waits for this one's share.)
+        let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
-            let (work, count, epoch) = loop {
-                if let Some(work) = state.work
-                    && state.generation != last_gen
-                {
-                    let (count, epoch) = (state.count, state.generation);
-                    state.running += 1;
-                    break (work, count, epoch);
-                }
+            let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
             };
-            last_gen = epoch;
+            state.running += 1;
             drop(state);
-
-            let mut panicked = false;
-            loop {
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
-                let working = crate::timeline::span("a landing's job");
-                // SAFETY: counted in `running`, so `each` has not returned.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-                working.end();
-                if ran.is_err() {
-                    self.stop.store(true, Ordering::Relaxed);
-                    panicked = true;
-                    break;
-                }
-            }
-
+            let working = crate::timeline::span("a landing's job");
+            // SAFETY: counted in `running`, so `each` has not returned.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+            working.end();
+            priority.keep();
             state = self.state();
             state.running -= 1;
-            state.panicked |= panicked;
+            state.panicked |= ran.is_err();
             if state.running == 0 {
                 self.idle.notify_all();
             }
@@ -312,13 +324,9 @@ impl Pool {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        self.next.store(0, Ordering::Relaxed);
-        self.stop.store(false, Ordering::Relaxed);
-        {
-            let mut state = self.state();
-            state.generation = state.generation.wrapping_add(1);
-            (state.work, state.count, state.panicked) = (Some(work), count, false);
-        }
+        let mut state = self.state();
+        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        drop(state);
         if count > self.threads {
             self.more.notify_all();
         } else {
@@ -326,19 +334,10 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
+                let Some((_, i)) = take(&mut self.state()) else { break };
                 f(i);
             }
         }));
-        if ran.is_err() {
-            self.stop.store(true, Ordering::Relaxed);
-        }
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
@@ -352,6 +351,16 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
+}
+
+/// The next number of the batch, if there is one.
+fn take(state: &mut State) -> Option<(Work, usize)> {
+    let work = state.work?;
+    if state.next >= state.count {
+        return None;
+    }
+    state.next += 1;
+    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.
@@ -629,22 +638,32 @@ unsafe fn piece_at(
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+        if take {
+            // Fetched card pieces (`land_card`) already failed GPU hash comparison
+            // (99.8% have changed bytes): skip the 120 MB/frame `safecopy::differ`
+            // pre-scan and open the piece's bounding guard span once before merging.
+            let first_off = parts[0].0;
+            let opening = std::time::Instant::now();
+            crate::watch::landing(title + first_off, end - first_off);
+            spent(stat::NOTES, opening);
+        } else {
+            differing.fill(false);
+            for_pages(title, parts, |from, n| {
+                // SAFETY: the caller's.
+                if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                    differing[(title + from) / PAGE - base] = true;
+                }
+            });
+            let Some(first) = differing.iter().position(|&d| d) else {
+                for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+                return 0;
+            };
+            let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+            let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+            let opening = std::time::Instant::now();
+            crate::watch::landing(from, to - from);
+            spent(stat::NOTES, opening);
+        }
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();

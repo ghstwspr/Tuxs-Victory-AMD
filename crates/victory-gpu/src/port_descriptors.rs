@@ -3,7 +3,7 @@
 //! every changed heap page goes (`VICTORY_PORT_DESCRIPTORS=1`, off by
 //! default; read in [`on`]).
 //!
-//! What the title does (the target binary; `victory-loader`'s
+//! What the title does (game_scarlett_master.exe; `victory-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
 //! the memory of its frame allocator (image +0x4d9f400), which hands out the
 //! draws' and dispatches' descriptor tables and much else (constants, list
@@ -424,7 +424,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         // A draw read it through a table lately: the draw makes it anyway.
         CHECKED[5].fetch_add(1, Relaxed);
     }
-    let n = MISSED_ALL.fetch_add(1, Relaxed);
+    let all = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
@@ -432,7 +432,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
     }
-    if should_warn_missed(n) {
+    if should_warn_missed(all) {
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
@@ -451,9 +451,7 @@ static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
 /// the switch, its memory copy functions mark the view records they copy
-/// into the heap (the fallback of run port2-2 found ~250 view records a
-/// frame on 16 pages that the six stores had not told of, the last writers
-/// of their blocks the runtime's `memcpy` among them).
+/// into the heap.
 pub fn import(name: &str, address: usize) -> usize {
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
@@ -684,19 +682,18 @@ mod tests {
     fn plan_parts_keeps_marked_runs_and_check_pages_disjoint() {
         let start = 0x2000_0000u64;
         let step = 32u64;
-        let page_size = 65536usize; // 2048 slots per page
+        let page_size = 65536usize;
         let count = 8192u32;
         let end = start + u64::from(count) * step;
         let start_usize = start as usize;
 
-        // Pass fallback pages in wrap-around order (page 2, then page 1).
         let pages = [start_usize + 2 * page_size, start_usize + page_size];
         let runs = [
-            (100, 10),   // wholly before page 1
-            (2040, 15),  // straddles start of page 1 (2040..2048 kept, 2048..2055 in page 1)
-            (2060, 10),  // wholly inside page 1
-            (4090, 12),  // straddles page 1 / page 2 boundary (4090..4102 wholly inside merged checks)
-            (6140, 10),  // straddles end of page 2 (6140..6144 in page 2, 6144..6150 kept)
+            (100, 10),
+            (2040, 15),
+            (2060, 10),
+            (4090, 12),
+            (6140, 10),
         ];
 
         let (parts, taken_in_check) = plan_parts(start, end, step, count, &runs, &pages, page_size);
@@ -720,14 +717,12 @@ mod tests {
             ]
         );
 
-        // Verify all parts are pairwise disjoint.
         let mut all_ranges: Vec<(usize, usize)> = parts.iter().map(|&(f, t, _)| (f, t)).collect();
         all_ranges.sort_unstable();
         for w in all_ranges.windows(2) {
             assert!(w[0].1 <= w[1].0, "overlapping parts: {:?} and {:?}", w[0], w[1]);
         }
 
-        // Verify taken_in_check covers exact overlapping slots.
         assert_eq!(taken_in_check, vec![(2048, 7), (2060, 10), (4090, 12), (6140, 4)]);
         assert!(!was_taken_in_check(&taken_in_check, 2047));
         assert!(was_taken_in_check(&taken_in_check, 2048));
@@ -749,7 +744,6 @@ mod tests {
         MISSED_ALL.store(0, Relaxed);
         WRITERS.lock().unwrap().clear();
 
-        // Slot 5 is marked: pending (CHECKED[3]) increments, tabled (CHECKED[5]) and missed (CHECKED[1], MISSED_ALL) do not.
         mark(start + 5 * 32);
         missed(5, start + 5 * 32, true, true);
         assert_eq!(CHECKED[3].load(Relaxed), 1);
@@ -757,13 +751,11 @@ mod tests {
         assert_eq!(CHECKED[5].load(Relaxed), 0);
         assert_eq!(MISSED_ALL.load(Relaxed), 0);
 
-        // Unmarked tabled view record increments both missed and tabled, plus MISSED_ALL.
         missed(6, start + 6 * 32, true, true);
         assert_eq!(CHECKED[1].load(Relaxed), 1);
         assert_eq!(CHECKED[5].load(Relaxed), 1);
         assert_eq!(MISSED_ALL.load(Relaxed), 1);
 
-        // Even after line() resets CHECKED[1], the global warn sequence continues past 20 without resetting.
         for i in 7..28 {
             missed(i, start + u64::from(i) * 32, true, false);
         }

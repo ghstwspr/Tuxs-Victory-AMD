@@ -27,8 +27,6 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
-# The Rust side allocates through mimalloc (per-thread caches) instead of the
-# process heap it shares with the title and the drivers.
 mimalloc = ["dep:mimalloc"]
 
 [lints]

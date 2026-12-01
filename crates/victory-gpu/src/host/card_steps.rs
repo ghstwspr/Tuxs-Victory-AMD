@@ -76,11 +76,12 @@ use crate::shadow::Shadow;
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
+    let env = *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
         Some("1") => 1,
         Some("2") => 2,
         _ => 0,
-    })
+    });
+    crate::livecfg::get_u64(crate::livecfg::Key::CardSteps).map_or(env, |v| (v as u32).min(2))
 }
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
@@ -157,6 +158,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             copy: false,
                         });
                     }
+                }
+                for &(from, to) in &flight.texture_back_ranges {
+                    out.push(Writer {
+                        shadow: None,
+                        from,
+                        to,
+                        copy: false,
+                    });
                 }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
@@ -359,26 +368,19 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
+        let ahead: Box<dyn Iterator<Item = usize>> =
+            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
+        for k in ahead {
+            let (j, at): (usize, u32) = out[k];
+            let Some((jr, jw)) = reads_writes(&does[j]) else {
+                continue;
+            };
+            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                level = at + 1;
+            }
+        }
         if writes {
-            for &(j, at) in &out {
-                if at >= level
-                    && let Some((jr, jw)) = reads_writes(&does[j])
-                    && (meet(jw, r) || meet(jw, w) || meet(jr, w))
-                {
-                    level = at + 1;
-                }
-            }
             copies.push(out.len());
-        } else if !copies.is_empty() {
-            for &k in &copies {
-                let (j, at) = out[k];
-                if at >= level
-                    && let Some((_, jw)) = reads_writes(&does[j])
-                    && meet(jw, r)
-                {
-                    level = at + 1;
-                }
-            }
         }
         out.push((i, level));
     }
@@ -447,6 +449,11 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                         asked: touches(written, at, at + len),
                     }
                 }
+                &Step::Plane((at, len), _) => Does::Read {
+                    from: at,
+                    to: at.saturating_add(len),
+                    asked: touches(written, at, at.saturating_add(len)),
+                },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
@@ -563,7 +570,10 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // Include NON_PIXEL/PIXEL_SHADER_RESOURCE (via GENERIC_READ) so raw SRV
+    // constant-buffer reads under VICTORY_PORT_CBV=1 invalidate RDNA2 vL1/TCP
+    // cache when `own.between` is recycled from POOL across frames.
+    let constants = D3D12_RESOURCE_STATE_GENERIC_READ;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -612,12 +622,6 @@ unsafe impl Send for Own {}
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
-/// The most landed lists kept in [`POOL`] (`VICTORY_CARD_STEPS_POOL`).
-fn pool_most() -> Option<usize> {
-    static MOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_POOL").ok().and_then(|v| v.trim().parse().ok()))
-}
-
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -655,12 +659,7 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        // Each kept one holds a command allocator (`VICTORY_CARD_STEPS_POOL`,
-        // unset: no bound, as before; issues #329, #376).
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool_most().is_none_or(|most| pool.len() < most) {
-            pool.push(self.own);
-        }
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
 
@@ -778,7 +777,7 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    held.retain(|&(s, l), _| !meet((s, s + l), (dst, dst + len)));
+                    held.clear();
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
@@ -804,15 +803,33 @@ impl Host {
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        // Grow consecutive ops touching the same shadow outside the hash map
+        // (VIctory-NVIDIA #2049, Rixnei).
+        let mut last: Option<(usize, Arc<Shadow>, usize, usize)> = None;
+        let put = |spans: &mut ByCopy<(Arc<Shadow>, usize, usize)>,
+                   (key, shadow, from, to): (usize, Arc<Shadow>, usize, usize)| {
+            let span = spans.entry(key).or_insert_with(|| (shadow, from, to));
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        };
         for op in &ops {
             let to = match &op.to {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
             for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+                let key = Arc::as_ptr(shadow) as usize;
+                match &mut last {
+                    Some((k, _, from, to)) if *k == key => (*from, *to) = ((*from).min(at), (*to).max(at + op.len)),
+                    _ => {
+                        if let Some(done) = last.replace((key, shadow.clone(), at, at + op.len)) {
+                            put(&mut spans, done);
+                        }
+                    }
+                }
             }
+        }
+        if let Some(done) = last {
+            put(&mut spans, done);
         }
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
@@ -884,7 +901,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer_deferred(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })

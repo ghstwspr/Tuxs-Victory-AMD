@@ -12,6 +12,25 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The bytes of payload every translated mesh shader declares and never
+/// reads: 4 unless `VICTORY_MESH_LAUNCH=0` (none then, as before). With
+/// it the host puts an amplification shader of its own in front of the
+/// mesh shader (the launch of an indirect mesh record, `victory-gpu`'s
+/// `launch`), whose payload must have the size the mesh shader declares: a
+/// mesh shader that declares none is refused with one, and one that
+/// declares a payload is still taken without an amplification shader.
+/// Read here too so that the switch is part of the shader cache's key.
+pub fn mesh_payload_bytes() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_LAUNCH").is_none_or(|v| v != "0")) {
+        4
+    } else {
+        0
+    }
+}
+/// The register space the host's amplification shader binds in (`b0`,
+/// `t0`, `u0`): no translated shader binds there.
+pub const LAUNCH_SPACE: u32 = 9;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -106,6 +125,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -200,11 +221,8 @@ thread_local! {
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
-/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
-/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
-/// constant buffer view cannot take) instead of a copy made at every submission. The host's
-/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
-/// the translation: the shader cache keys on the switch.
+/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV.
+/// Part of the translation: the shader cache keys on the switch.
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
@@ -597,17 +615,6 @@ impl Shader {
                 }
             }
         }
-        // The flags of what lowering made, as the module writes it: what only
-        // unread values or never-taken edges used is not written (286a00e).
-        let uses = self.m.uses();
-        for (flag, used) in [
-            (flags::RESOURCE_HEAP, uses.heap),
-            (flags::SAMPLER_HEAP, uses.sampler_heap),
-            (flags::WAVE_OPS, uses.wave),
-            (flags::INT64, uses.int64),
-        ] {
-            self.flags = if used { self.flags | flag } else { self.flags & !flag };
-        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
@@ -872,7 +879,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload_bytes(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -919,6 +926,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // One back edge per loop header, as DXC writes them: vkd3d-proton's
+        // converter (dxil-spirv) recurses without end on headers with several.
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

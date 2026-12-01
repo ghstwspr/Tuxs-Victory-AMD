@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-#[cfg(windows)]
-#[path = "fsr_4k.rs"]
-mod fsr_4k;
+#[cfg(any(windows, test))]
+#[path = "native_1440p.rs"]
+mod native_1440p;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -57,7 +57,6 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -66,26 +65,59 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = if let Some(preset) = fsr {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
-        let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
-        )?;
-        // Select the provider before the first lookup builds the import registry.
-        victory_hle::modules::fidelityfx::use_host_dir(dir)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
-        // SAFETY: Windows supports setting the environment across threads.
-        // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
-        victory_loader::load(&prepared, &cache)?
+    // Series X 1440p output (with selectable 1440/1080/900/720 scene height) or
+    // Series S temporal scene height (1080/900/720/626/540 -> 1080p via renderer 6):
+    // each patched image gets its own cache folder beside the stock one.
+    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let scene_height_env: Option<u32> = std::env::var("VICTORY_SCENE_HEIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    let native_1440p = matches!(console, Console::SeriesX)
+        && (render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"));
+    let series_s_height: Option<u32> = matches!(console, Console::SeriesS)
+        .then(|| {
+            std::env::var("VICTORY_SERIES_S_HEIGHT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+        .flatten();
+    let images = if native_1440p {
+        let scene_h = scene_height_env.unwrap_or(if render_1080p { 1080 } else { 1440 });
+        let (w, h) = native_1440p::prepare(&mut prepared, scene_h)?;
+        // SAFETY: nothing else runs yet; the title and the display mode list
+        // read these later.
+        unsafe {
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_NATIVE_1440P", "1");
+        }
+        println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
+        let subdir = match scene_h {
+            1440 => "images/native-1440p-sdr",
+            1080 => "images/1080p-to-1440p-sdr",
+            900 => "images/900p-to-1440p-sdr",
+            720 => "images/720p-to-1440p-sdr",
+            _ => "images/native-1440p-sdr",
+        };
+        cfg.cache_subdir(subdir)?
+    } else if let Some(s_h) = series_s_height {
+        let (w, h) = native_1440p::prepare_series_s(&mut prepared, s_h)?;
+        println!(
+            "display        {}x{} SDR (Series S temporal), scene {w}x{h}",
+            native_1440p::SERIES_S_WIDTH,
+            native_1440p::SERIES_S_HEIGHT
+        );
+        cfg.cache_subdir(&format!("images/series-s-{s_h}p"))?
     } else {
-        victory_loader::load(&prepared, &images)?
+        cfg.cache_subdir("images")?
     };
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute && std::env::var_os("VICTORY_EARLY_DEVICE").is_none_or(|v| v != "0") {
+        let started = std::time::Instant::now();
+        victory_hle::modules::d3d12x::init_host()
+            .map_err(|e| anyhow::anyhow!("early host D3D12 device initialization failed: {e}"))?;
+        tracing::info!("host D3D12 device ready in {} ms (early)", started.elapsed().as_millis());
+    }
+    let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -151,7 +183,8 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one during System Init (#930) with nothing saying why. Stubs only if asked for.
+        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
                 "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
@@ -228,10 +261,18 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute && !native_1440p {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    // Optional RAGE 9 engine-level graphics quality controls (all off by default;
+    // opt-in via VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_LOW_SHADOWS, etc.).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::engine::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -363,7 +404,7 @@ fn timers(base: usize, size: usize) {
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (e.g. 30 s watchdog) runs on
+/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]

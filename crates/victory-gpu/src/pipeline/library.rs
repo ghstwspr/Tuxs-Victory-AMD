@@ -79,6 +79,27 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// When this run last serialized the whole pipeline library (`crate::host::now_ms`;
+/// 0 until the first write, so the interval counts from process start).
+static WRITTEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a periodic save writes the whole multi-GB pipeline library
+/// (`now`: clean-exit flush; `added`: new pipelines stored since the last
+/// library write; `since_ms`: elapsed ms since the last write). Batches by
+/// count (64 new pipelines) or time (10 minutes), while always flushing on
+/// clean exit (`now == true`).
+fn library_due(now: bool, added: u64, since_ms: u64) -> bool {
+    const MANY: u64 = 64;
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    added > 0 && (now || added >= MANY || since_ms >= WAIT_MS)
+}
+
+/// Batch full pipeline library disk writes to 64 new pipelines or 10 minutes
+/// (`VICTORY_LIBRARY_SAVE_BATCH=0`: write every 20 s on any new pipeline).
+fn save_batch_on() -> bool {
+    crate::toggled!("VICTORY_LIBRARY_SAVE_BATCH")
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -493,32 +514,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    // An empty library is asked for with a null blob: vkd3d-proton refuses a
-    // non-null blob of length 0 (an empty Rust slice) with E_INVALIDARG, and no
-    // pipeline was ever kept under Proton. As DexNom PR #36 / upstream PR #1722.
-    let empty = || -> windows::core::Result<ID3D12PipelineLibrary1> {
-        let mut out = std::ptr::null_mut();
-        // SAFETY: the method's own arguments; a null blob of length 0 makes
-        // an empty library, written to `out`.
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                std::ptr::null(),
-                0,
-                &ID3D12PipelineLibrary::IID,
-                &mut out,
-            )
-            .ok()?;
-            ID3D12PipelineLibrary::from_raw(out).cast()
-        }
-    };
-    let library = match empty() {
-        Ok(library) => library,
-        Err(e) => {
-            tracing::info!(error = %e, "empty host pipeline library refused");
-            return None;
-        }
-    };
+    let library = make(&[]).ok()?;
     Some(Library {
         library,
         _blob: Blob::None,
@@ -591,6 +587,23 @@ pub(crate) fn pipeline(
         )
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
+    if store_later() {
+        if let Ok(_stores) = library.saving.try_read() {
+            let _all = one_call();
+            let _call = call("store", name);
+            storing.next("pipeline: store a PSO in the driver library");
+            // SAFETY: a live pipeline; a name already stored is refused harmlessly.
+            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                library.added.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            PENDING_STORES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((wide.clone(), pso.clone()));
+        }
+        return Ok(pso);
+    }
     let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
@@ -601,6 +614,31 @@ pub(crate) fn pipeline(
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
+}
+
+/// Whether newly built pipelines hand themselves out immediately when a library
+/// save is in progress, deferring `StorePipeline` until the save lock releases
+/// (`VICTORY_LIBRARY_STORE_LATER=1`, ported from cool_fox 4a028f31).
+fn store_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_STORE_LATER").is_ok_and(|v| v.trim() == "1"))
+}
+
+static PENDING_STORES: Mutex<Vec<(HSTRING, ID3D12PipelineState)>> = Mutex::new(Vec::new());
+
+fn drain_pending_stores(library: &Library) {
+    let pending = std::mem::take(&mut *PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner()));
+    if pending.is_empty() {
+        return;
+    }
+    let _all = one_call();
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for (wide, pso) in pending {
+        // SAFETY: live pipeline and null-terminated UTF-16 name.
+        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -631,10 +669,16 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let since = crate::host::now_ms().saturating_sub(WRITTEN_AT.load(Ordering::Relaxed));
+        let due = if save_batch_on() {
+            library_due(now, added, since)
+        } else {
+            added > 0
+        };
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !due {
             return;
         }
-        if added == 0 {
+        if !due {
             0
         } else {
             // SAFETY: a plain query.
@@ -647,10 +691,12 @@ pub(crate) fn save(now: bool) {
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
+            WRITTEN_AT.store(crate::host::now_ms(), Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
         }
     };
+    drain_pending_stores(library);
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -680,8 +726,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            queued_at_creation = super::make::EAGER.load(Ordering::Relaxed),
-            queued_at_creation_used = super::make::EAGER_USED.load(Ordering::Relaxed),
+            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
+            new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -742,6 +788,9 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+/// Title pipelines that took [`SLOW_MS`] or longer to make in this run (with
+/// the driver's cache answering, a handful: `sampler_order`).
+pub(crate) static SLOW_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -769,6 +818,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         return;
     }
+    SLOW_NOW.fetch_add(1, Ordering::Relaxed);
     let mut slow = slow_ones();
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {

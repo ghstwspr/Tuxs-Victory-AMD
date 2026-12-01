@@ -1,6 +1,6 @@
 //! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
-//! Used when a title presents dual display planes on Series S.
+//! Grand Theft Auto VI presents so on Series S.
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
 //! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
@@ -84,10 +84,30 @@ impl Composer {
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
+            let _bytes = |b: &ID3DBlob| {
+                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+            };
             let device = &host.device;
-            // Not the blob: under Wine the host refuses the signature inside
-            // it (E_FAIL), while a description read from the source's `RS`
-            // and serialized here works, as the title's own signatures do.
+            // The static sampler of `RS` as the compiler fills it in, given its
+            // place in the driver's table like the title's (`sampler_order`).
+            crate::pipeline::sampler_order::before(
+                device,
+                &[D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 16,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                    BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }],
+            );
             let root: ID3D12RootSignature = crate::rootstring::make(device, SOURCE)?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),

@@ -258,26 +258,6 @@ pub(super) struct Trace {
     /// The submissions, by the fence's value.
     pub(super) runs: Vec<Run>,
     pub(super) frames: Vec<(u64, u32)>,
-    /// Ticks the card's times were moved later by, see [`card_shift`].
-    pub(super) card_shift: u64,
-}
-
-/// How much later the card's times of `runs` must be for none (but the odd
-/// one, 1 in 100) to begin before its submission was sent. The card's clock
-/// is put on the PC's by GetClockCalibration, whose PC time under Wine (vkd3d-
-/// proton) is not QueryPerformanceCounter's: in the opening every submission
-/// ran ~316 ms before it was sent (tl.200/tl.320, Nov 28: start minus sent
-/// -316.2 ms at least, -315.9 for the tenth), and chains gave the card ~63
-/// ms a frame of "done, the wait not over yet" that was this. A submission
-/// that found the card idle begins as it is sent, so the earliest is the
-/// shift; the clock being late instead cannot be seen this way (0 then).
-fn card_shift(runs: &[Run]) -> u64 {
-    let mut early: Vec<u64> = runs.iter().filter(|r| r.on != (0, 0)).map(|r| r.t0.saturating_sub(r.on.0)).collect();
-    if early.is_empty() {
-        return 0;
-    }
-    early.sort_unstable_by(|a, b| b.cmp(a));
-    early[early.len() / 100]
 }
 
 impl Trace {
@@ -291,7 +271,6 @@ impl Trace {
             wakes: HashMap::new(),
             runs: Vec::new(),
             frames: Vec::new(),
-            card_shift: 0,
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
@@ -323,10 +302,6 @@ impl Trace {
             waits.sort_by_key(|w| w.t1);
         }
         trace.runs.sort_by_key(|r| r.fence);
-        trace.card_shift = card_shift(&trace.runs);
-        for r in trace.runs.iter_mut().filter(|r| r.on != (0, 0)) {
-            r.on = (r.on.0 + trace.card_shift, r.on.1 + trace.card_shift);
-        }
         trace.events = events;
         trace
     }
@@ -530,11 +505,6 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         id => labels.get(&id).cloned().unwrap_or_else(|| id.to_string()),
     };
     let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
-    let _ = writeln!(
-        text,
-        "the card's times moved {:.2} ms later (none may begin before it was sent; GetClockCalibration's PC time is off under Wine)",
-        ms(trace.card_shift)
-    );
 
     // The chains.
     let mut all: Vec<Part> = Vec::new();
@@ -889,32 +859,6 @@ mod tests {
         );
         // End to end: no part of the frame is missing or counted twice.
         assert!(chain.windows(2).all(|p| p[0].from == p[1].to));
-    }
-
-    /// The card's times, all early (its clock put wrong on the PC's), are
-    /// moved so the earliest begins as it was sent; one odd stamp in a
-    /// hundred does not move them more.
-    #[test]
-    fn the_cards_times_are_moved_to_after_their_sending() {
-        let mut events = Vec::new();
-        let mut stamps = Vec::new();
-        for i in 0..200u64 {
-            let sent = 10_000 + i * 100;
-            events.push(event(Kind::Sent, "ExecuteCommandLists", 3, (sent, sent + 5), i + 1, i + 1));
-            // 300 ticks early, and later by 0..40 when the card was busy.
-            let late = (i % 5) * 10;
-            stamps.push((sent - 300 + late, sent - 300 + late + 50));
-        }
-        // One stamp far off.
-        stamps[7] = (1_000, 1_050);
-        let trace = Trace::new(events, &stamps);
-        assert_eq!(trace.card_shift, 300);
-        assert_eq!(trace.runs[0].on, (10_000, 10_050));
-        assert_eq!(trace.runs[1].on, (10_110, 10_160));
-        assert!(trace.runs.iter().enumerate().all(|(i, r)| i == 7 || r.on.0 >= r.t0));
-        // Times on time are left alone.
-        let trace = Trace::new(vec![event(Kind::Sent, "ExecuteCommandLists", 3, (100, 105), 1, 1)], &[(110, 150)]);
-        assert_eq!((trace.card_shift, trace.runs[0].on), (0, (110, 150)));
     }
 
     /// A wait nobody was seen to end (a timer) is a cause of its own, and

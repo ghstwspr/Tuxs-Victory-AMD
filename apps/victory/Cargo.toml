@@ -14,6 +14,7 @@ victory-loader.workspace = true
 victory-hle.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
+victory-formats.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -26,8 +27,6 @@ tempfile.workspace = true
 
 [features]
 default = ["mimalloc"]
-# The scripted keys alone (VICTORY_KEYS), see victory-hle.
-keys = ["victory-hle/keys"]
 # Rust allocations through mimalloc instead of the shared process heap.
 mimalloc = ["victory-hle/mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

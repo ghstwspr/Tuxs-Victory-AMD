@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -464,6 +470,18 @@ pub(crate) fn no_drain_here() {
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
     behind::queued()
+}
+
+/// Snapshot of `behind::LANE_STATE` for `CardClock` idle attribution.
+#[cfg(windows)]
+pub(crate) fn lane_state() -> u8 {
+    if behind::on() { behind::lane_state() } else { 0 }
+}
+
+/// Microseconds `victory-submit` spent inside `Job::Present` since last frame-rate line.
+#[cfg(windows)]
+pub(crate) fn take_present_us() -> u64 {
+    if behind::on() { behind::take_present_us() } else { 0 }
 }
 
 /// For the frame-rate line.
@@ -970,6 +988,15 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            if given + off + exports > 0 {
+                tracing::info!(
+                    given,
+                    off,
+                    exports,
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                );
+            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

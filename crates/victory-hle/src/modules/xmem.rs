@@ -106,17 +106,16 @@ pub extern "system" fn XMemVirtualAlloc(
         0 => PAGE_NOACCESS,
         p => p,
     };
-    // On Wine:
-    // - VICTORY_PORT_CONSTANTS=1 backs the 185 MB 32-bit graphics heap with private
-    //   committed VirtualAlloc (without MEM_WRITE_WATCH, to avoid mmu_notifier stalls
-    //   on amdgpu userptr) for coherent VK_EXT_external_memory_host access.
-    // - VICTORY_WINE_PRIVATE_32BIT=1 backs the 185 MB 32-bit graphics heap with private
-    //   committed VirtualAlloc + MEM_WRITE_WATCH (without userptr), keeping the 174 MB
-    //   BVH heap in 384 GB/s GDDR6 VRAM while replacing ~215 VirtualProtect software
-    //   guards/frame with batched kernel GetWriteWatch.
-    let wine_private_watch = on_wine() && private_32bit_on() && !port_on() && base.is_null() && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0;
-    let wine_private_port = on_wine() && port_on() && base.is_null() && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0;
-    let wine_private_any = wine_private_port || wine_private_watch;
+    // On Wine, VICTORY_WINE_PRIVATE_32BIT=1 backs the 32-bit graphics heap
+    // with private committed VirtualAlloc + MEM_WRITE_WATCH (without userptr),
+    // keeping GPU buffers in GDDR6 VRAM while replacing VirtualProtect software
+    // guards with batched kernel GetWriteWatch.
+    let wine_private_watch = on_wine()
+        && private_32bit_on()
+        && !port_on()
+        && base.is_null()
+        && kind & MEM_COMMIT == 0
+        && flags & ADDRESS_32BIT != 0;
     if !base.is_null() && in_private_port(base as usize, size) {
         note_protection(asked, kind, flags, base as usize, size);
         return base;
@@ -126,7 +125,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // shortcut: committing part of such a reservation later would fail
     // (the title's 23 calls never do); replace that part of the
     // placeholder then.
-    let placeholder = !wine_private_any && kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    let placeholder = !wine_private_watch && kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
@@ -135,14 +134,7 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    if wine_private_port {
-        // CRITICAL: Do NOT set MEM_WRITE_WATCH on a region pinned via amdgpu
-        // userptr (VK_EXT_external_memory_host). Wine implements write-watch
-        // resets via mprotect(PROT_READ), which triggers Linux mmu_notifier
-        // invalidations that synchronously stall and evict the entire GPU queue.
-        kind = MEM_RESERVE | MEM_COMMIT;
-        protect = PAGE_READWRITE;
-    } else if wine_private_watch {
+    if wine_private_watch {
         kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
         protect = PAGE_READWRITE;
     } else if placeholder {
@@ -205,32 +197,18 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // (For a host that cannot tell placeholders apart: the GPU side's note
-    // of them, so that their holes are not asked about every frame.)
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 && kind & MEM_REPLACE_PLACEHOLDER == 0 {
         victory_gpu::title_placeholder_reserved(at as usize, size);
     }
-    if !at.is_null() && wine_private_any {
+    if !at.is_null() && wine_private_watch {
         PRIVATE_PORT_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
-        if wine_private_port {
-            victory_gpu::title_memory_private_port(at as u64, size as u64);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size,
-                "renderer port 1 (Wine): 32-bit graphics heap backed by private VirtualAlloc for coherent RADV userptr"
-            );
-        } else {
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size,
-                "VICTORY_WINE_PRIVATE_32BIT: 32-bit graphics heap backed by private VirtualAlloc+MEM_WRITE_WATCH (replaces VirtualProtect guards)"
-            );
-        }
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            "VICTORY_WINE_PRIVATE_32BIT: 32-bit graphics heap backed by private VirtualAlloc+MEM_WRITE_WATCH"
+        );
     }
-    // (Some titles ask for their 32-bit heap with kind 0x42000,
-    // without the 64 KiB page bits: not `placeholder` above, though the host
-    // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && !wine_private_any && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+    if !at.is_null() && constrained && !wine_private_watch && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -305,35 +283,6 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
-
-/// The allocator id (bits 16-23) of graphics memory: what committed
-/// resources ask for (`victory_gpu::resource`).
-const D3D_ALLOCATOR: u64 = 128;
-/// Graphics blocks from this size up get a write-watched reservation of
-/// their own ([`graphics_block`]): a page of the GPU side's write tracking.
-const WATCHED_FROM: usize = 64 << 10;
-/// The blocks [`graphics_block`] reserved, for [`XMemFreeDefault`].
-static WATCHED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
-
-/// Graphics memory of a page or more (committed resources): a reservation of
-/// its own from [`XMemVirtualAlloc`], write-watched as the runtime's memory
-/// is, so that the GPU side copies only the pages the title wrote since its
-/// last copy (decision 0007). From the host heap it was memory the GPU side
-/// cannot watch, copied whole at every submission that used it. `None` for
-/// other blocks, an alignment past what a reservation gives, or a refusal:
-/// they come from the host heap.
-fn graphics_block(size: usize, attributes: u64) -> Option<*mut c_void> {
-    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
-    if attributes >> 16 & 0xff != D3D_ALLOCATOR || size < WATCHED_FROM || align > WATCHED_FROM {
-        return None;
-    }
-    let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
-    if at.is_null() {
-        return None;
-    }
-    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
-    Some(at)
-}
 
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
@@ -410,9 +359,6 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
-    if let Some(block) = graphics_block(size, attributes) {
-        return block;
-    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -445,8 +391,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
-        let watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
-        if attributes & ALLOC_32BIT != 0 || watched {
+        if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1172,19 +1117,16 @@ fn port_on() -> bool {
 
 /// `VICTORY_WINE_PRIVATE_32BIT=1`: back the 32-bit graphics heap with private
 /// `VirtualAlloc + MEM_WRITE_WATCH` on Wine so `GetWriteWatch` replaces software
-/// `VirtualProtect` page guards while keeping the 174 MB heap in GDDR6 VRAM.
+/// `VirtualProtect` page guards while keeping GPU buffers in VRAM.
 fn private_32bit_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_WINE_PRIVATE_32BIT").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_WINE_PRIVATE_32BIT").is_ok_and(|v| v.trim() == "1"));
     *ON
 }
 
-/// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes.
+/// The title's reservations of 64 KiB pages for 32-bit graphics memory.
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// On Wine with `VICTORY_PORT_CONSTANTS=1`: 32-bit graphics heap reservations
-/// backed by private committed `VirtualAlloc` memory instead of `MapViewOfFile`
-/// section views (for coherent `amdgpu` userptr / `VK_EXT_external_memory_host`).
 static PRIVATE_PORT_REGIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 fn in_private_port(addr: usize, len: usize) -> bool {
@@ -1207,8 +1149,8 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
 ///
-/// A title may allocate all pages of its 32-bit heap in one call
-/// and map its pieces in another order than their addresses (run
+/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
+/// and maps its five pieces in another order than their addresses (run
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
@@ -1319,19 +1261,61 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    if n == 0 {
+        return address;
+    }
+    let span_bytes = n * PAGE;
+    let end = base + span_bytes;
     let Some(pages) = pages else {
+        // Fast path: if no mapped view overlaps `[base, end)`, avoid acquiring
+        // `title_memory_remapping` and skip no-op unmap work.
+        let any_mapped = physical
+            .views
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&vb, &(vl, _))| vb + vl > base);
+        if !any_mapped {
+            return address;
+        }
+        let _changing = changing_range(&physical, base, span_bytes);
+        unmap(&mut physical, base, span_bytes);
         return address;
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    if let Some(bad_idx) = slices.iter().position(Option::is_none) {
+        let _changing = changing_range(&physical, base, span_bytes);
+        unmap(&mut physical, base, span_bytes);
+        tracing::warn!(page = pages[bad_idx], "XMemMapPhysicalPages: unknown page");
+        return std::ptr::null_mut();
+    }
+    // Fast path: if every page in `[base, end)` is already mapped to the exact
+    // same section + page index, skip unmapping/remapping and avoid breaking
+    // write-watch guards or hitting wineserver.
+    let all_same = (0..n).all(|k| {
+        let at = base + k * PAGE;
+        let want = slices[k].as_ref().unwrap();
+        physical
+            .views
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(&vb, (vl, have))| {
+                at < vb + *vl
+                    && Arc::ptr_eq(&have.section, &want.section)
+                    && have.index + (at - vb) / PAGE == want.index
+            })
+    });
+    if all_same {
+        return address;
+    }
+    // Until the pages are mapped again: `unmap` takes whole views away and
+    // maps what stays of them again, and a mapped view is a reservation
+    // until it is committed. A read of title memory in place must not fall
+    // into that gap (`victory_gpu::title_memory_remapping`).
+    let _changing = changing_range(&physical, base, span_bytes);
+    unmap(&mut physical, base, span_bytes);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1377,23 +1361,30 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             return scatter(&wanted).into();
         }
     }
-    for i in 0..n {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (address, page) = unsafe {
-            (
-                *addresses.add(i),
-                if pages.is_null() || *pages.add(i) == 0 {
-                    std::ptr::null()
-                } else {
-                    pages.add(i)
-                },
-            )
-        };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
-            return 0;
+    let run = || {
+        for i in 0..n {
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            let (address, page) = unsafe {
+                (
+                    *addresses.add(i),
+                    if pages.is_null() || *pages.add(i) == 0 {
+                        std::ptr::null()
+                    } else {
+                        pages.add(i)
+                    },
+                )
+            };
+            if XMemMapPhysicalPages(address, 1, page).is_null() {
+                return 0;
+            }
         }
+        1
+    };
+    if n > 1 {
+        victory_gpu::title_memory_notes_gathered(run)
+    } else {
+        run()
     }
-    1
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
@@ -1401,14 +1392,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
-pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
-    let _costed = Costed::begin(None);
-    let _busy = Busy::begin();
-    let mut physical = physical();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
+/// Whether [`map_aliases`] acquires `PHYSICAL` and the global remapping lock
+/// once per batch instead of per-range fine-grained locks (`VICTORY_MAP_ONCE=1`,
+/// opt-in, PR #3850). `REMAPPED` texture-queue notes are always gathered per batch.
+fn map_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1"))
+}
+
+fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
+    unmap(physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -1417,20 +1410,45 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(physical, to + k, PAGE, slice) {
             return false;
         }
     }
     true
 }
 
+pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    let (to, from, len) = (to as usize, from as usize, len as usize);
+    let _costed = Costed::begin(None);
+    let _busy = Busy::begin();
+    let mut physical = physical();
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
+    let _changing = changing_range(&physical, to, len);
+    alias_held(&mut physical, to, from, len)
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    let _costed = Costed::begin(None);
-    lift_thread();
-    if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
+    let run = || {
+        let _costed = Costed::begin(None);
+        lift_thread();
+        if side_by_side() <= 1 {
+            if map_once() && ranges.len() > 1 {
+                let _busy = Busy::begin();
+                let mut physical = physical();
+                let _changing = victory_gpu::title_memory_remapping();
+                return ranges
+                    .iter()
+                    .all(|&(to, from, len)| alias_held(&mut physical, to as usize, from as usize, len as usize));
+            }
+            return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        }
+        map_aliases_parallel(ranges)
+    };
+    victory_gpu::title_memory_notes_gathered(run)
+}
+
+fn map_aliases_parallel(ranges: &[(u64, u64, u64)]) -> bool {
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
@@ -1502,6 +1520,23 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Per-16 MiB remapping lock covering `[base, base + len)` plus any existing
+/// views reaching past its edges (which `unmap` splits and re-maps).
+fn changing_range(physical: &Physical, base: usize, len: usize) -> victory_gpu::Remapping {
+    let end = base.saturating_add(len);
+    let holding = |at: usize| {
+        physical
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(start, (size, _))| at < *start + size)
+            .map(|(start, (size, _))| (*start, *start + size))
+    };
+    let lo = holding(base).map_or(base, |(start, _)| start.min(base));
+    let hi = if len == 0 { end } else { holding(end - 1).map_or(end, |(_, stop)| stop.max(end)) };
+    victory_gpu::title_memory_remapping_range(lo, hi.saturating_sub(lo).max(1))
 }
 
 /// Pages changed under the locks at once.
@@ -2096,8 +2131,6 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    // Splitting and joining placeholders on a Wine private port region is a
-    // no-op: the region stays one contiguous private VirtualAlloc block.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
         && in_private_port(address as usize, size)
     {
@@ -2161,39 +2194,6 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
-    }
-
-    /// Graphics blocks of a page or more get a write-watched reservation of
-    /// their own (the GPU side copies only the pages written into their host
-    /// copy) and go back to the system when freed; smaller ones, and other
-    /// allocators' blocks, come from the host heap as before.
-    #[test]
-    fn large_graphics_blocks_are_write_watched() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE, VirtualQuery};
-        let watched = |at: *mut c_void, len: usize| {
-            let (mut found, mut count, mut granularity) = (0usize, 1usize, 0u32);
-            // SAFETY: room for one answer; no reset.
-            unsafe { GetWriteWatch(0, at, len, (&raw mut found).cast(), &mut count, &mut granularity) == 0 }
-        };
-        let graphics = D3D_ALLOCATOR << 16 | 0x10 << ALIGNMENT_SHIFT;
-        let len = 3 * WATCHED_FROM + 100;
-        let p = XMemAllocDefault(len, graphics);
-        assert!(!p.is_null());
-        assert_eq!(p as usize % WATCHED_FROM, 0, "64 KiB aligned");
-        assert!(watched(p, len), "write-watched");
-        // SAFETY: the bytes just allocated.
-        unsafe { p.cast::<u8>().add(len - 1).write_volatile(7) };
-        XMemFreeDefault(p, graphics);
-        // SAFETY: plain query of an address.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(p, &mut info, size_of_val(&info)) };
-        assert_eq!(info.State, MEM_FREE, "released");
-        for (size, attributes) in [(1000, graphics), (len, 0x10 << ALIGNMENT_SHIFT)] {
-            let q = XMemAllocDefault(size, attributes);
-            assert!(!q.is_null() && !watched(q, size), "{size} bytes, {attributes:#x}: from the heap");
-            XMemFreeDefault(q, attributes);
-        }
     }
 
     #[test]

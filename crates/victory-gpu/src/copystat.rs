@@ -226,6 +226,7 @@ pub(crate) enum Timed {
     /// Ours in front of the lists, the steps done on the card.
     Steps,
     /// The compare of copies in the card's memory, behind the lists.
+    #[allow(dead_code)]
     Compare,
     /// Another of ours (the timeline's stamps).
     Other,
@@ -444,13 +445,12 @@ fn big_blocks() -> String {
 /// With the `mimalloc` feature the blocks come from mimalloc instead.
 struct Counting;
 
-/// Where [`Counting`] gets its blocks.
 #[cfg(not(feature = "mimalloc"))]
 const INNER: std::alloc::System = std::alloc::System;
 #[cfg(feature = "mimalloc")]
 const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
+// SAFETY: every call goes to the inner allocator unchanged; only
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
@@ -1498,7 +1498,7 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    for (what, (n, us, longest)) in by.into_iter().take(60) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,

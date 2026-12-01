@@ -20,8 +20,8 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for runtime data: it is inside the source tree \
-         ({root}). Keep external data, caches and outputs outside the repository \
+        "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
+         ({root}). Keep game files, caches and outputs outside the repository \
          (see docs/asset-policy.md)"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },

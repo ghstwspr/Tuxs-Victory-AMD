@@ -194,8 +194,6 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The title needs the open back list for a synchronous host API call.
-    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -237,9 +235,6 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
-                    if inner.waiting_for_back {
-                        self.moved.notify_all();
-                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -277,14 +272,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 32;
-            let mut backs = held(&BACKS);
-            if backs.len() < BACKS_MOST {
-                backs.push(inner.back);
-            } else {
-                drop(backs);
-                super::drop_back_list(inner.back as This);
-            }
+            held(&BACKS).push(inner.back);
         }
     }
 }
@@ -376,31 +364,6 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
-}
-
-/// Lets a host API record at the current position of the title's open list.
-/// The caller is the sole writer of this list until its API call returns.
-/// Only preceding chunks of this recording have to finish translation.
-pub(crate) fn for_external(this: This) -> Option<This> {
-    if this.is_null() {
-        return None;
-    }
-    if super::host_list(this).is_some() {
-        return Some(this);
-    }
-    let front = front(this);
-    if front.closed {
-        return None;
-    }
-    front.hand_over();
-    let recording = front.recording.as_ref()?;
-    let mut inner = held(&recording.inner);
-    if inner.scheduled {
-        inner.waiting_for_back = true;
-        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
-        inner.waiting_for_back = false;
-    }
-    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// An argument as a word.
@@ -584,8 +547,33 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // Evaluate `D3D12_BARRIER_GROUP` pointers right now while the title's
+    // stack/memory array is live, and carry the full `BarrierPlan` (including
+    // `EnhancedGlobal` sync/access masks!) so `VICTORY_ENHANCED_BARRIERS=1`
+    // is NOT downgraded to `UAV_BARRIER(NULL)` under `VICTORY_THIN=1`.
+    if count == 0 {
+        front(this).put(BARRIER_GROUPS, &[0]);
+        return;
+    }
+    match super::barrier_groups_plan(count, groups) {
+        super::BarrierPlan::None => {
+            front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+        }
+        super::BarrierPlan::LegacyUav => {
+            front(this).put(BARRIER_GROUPS, &[u64::from(count) | (1u64 << 32)]);
+        }
+        super::BarrierPlan::EnhancedGlobal { sync_before, sync_after, access_before, access_after } => {
+            front(this).put(
+                BARRIER_GROUPS,
+                &[
+                    u64::from(count) | (2u64 << 32),
+                    u64::from(sync_before) | (u64::from(sync_after) << 32),
+                    u64::from(access_before) | (u64::from(access_after) << 32),
+                ],
+            );
+        }
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -756,7 +744,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let raw = w.first().copied().unwrap_or(0);
+                let count = raw as u32;
+                let plan = match raw >> 32 {
+                    2 if w.len() >= 3 => super::BarrierPlan::EnhancedGlobal {
+                        sync_before: w[1] as u32,
+                        sync_after: (w[1] >> 32) as u32,
+                        access_before: w[2] as u32,
+                        access_after: (w[2] >> 32) as u32,
+                    },
+                    1 => super::BarrierPlan::LegacyUav,
+                    _ => super::BarrierPlan::None,
+                };
+                super::barrier_groups_apply(list, count, plan);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

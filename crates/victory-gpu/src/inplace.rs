@@ -759,18 +759,15 @@ impl Rig {
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
-        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWStructuredBuffer<uint> b : register(u0);\n[numthreads(1, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { b[2] = b[0] + b[1]; }\n";
+        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
-        // blob's own bytes.
+        // blob's own bytes, which hold the root signature too.
         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
             D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
             let code = code.ok_or_else(windows::core::Error::empty)?;
-            // Not the blob: under Wine the host refuses the signature inside
-            // it (E_FAIL), while a description read from the source's `RS`
-            // and serialized here works, as the title's own signatures do.
-            let root = crate::rootstring::make(&self.device, SOURCE)?;
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = crate::rootstring::make(&self.device, SOURCE)?;
             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
@@ -1507,70 +1504,6 @@ pub(crate) mod tests {
     }
 
     /// The census names each kind of memory.
-    #[test]
-    #[ignore]
-    fn radv_probe_private_vs_mapview() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        unsafe {
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
-            let device = device.unwrap();
-            let mut rig = Rig::new(&device).expect("Rig::new");
-            const SIZE: usize = 16 * K64;
-
-            // 1) Private VirtualAlloc + OpenExistingHeapFromAddress1
-            let priv_mem = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE).cast::<u8>();
-            assert!(!priv_mem.is_null());
-            fill(priv_mem, K64, 7);
-            let heap = open(&device, From::Part(priv_mem as usize, SIZE)).expect("priv open");
-            let buf = place(&device, &heap, 0, SIZE as u64).expect("priv place");
-            let r1 = rig.fetch(&buf, 0, K64).is_ok_and(|g| same(priv_mem, &g));
-            fill(priv_mem, K64, 9);
-            let r2 = rig.fetch(&buf, 0, K64).is_ok_and(|g| same(priv_mem, &g));
-            priv_mem.cast::<[u32; 3]>().write([40, 2, 0]);
-            let sh = rig.shade(buf.GetGPUVirtualAddress());
-            let got = priv_mem.cast::<[u32; 3]>().read();
-            eprintln!("PRIVATE VirtualAlloc: read1={r1} read_after_cpu={r2} shade={sh:?} uav_result={got:?}");
-            drop(buf);
-            drop(heap);
-            mem::VirtualFree(priv_mem.cast(), 0, mem::MEM_RELEASE);
-
-            // 2) MapViewOfFile(section) + OpenExistingHeapFromAddress1 (what port.rs does!)
-            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-            let sec = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
-            assert!(!sec.is_null());
-            let v1 = mem::MapViewOfFile(sec, mem::FILE_MAP_WRITE, 0, 0, SIZE).Value.cast::<u8>();
-            let v2 = mem::MapViewOfFile(sec, mem::FILE_MAP_WRITE, 0, 0, SIZE).Value.cast::<u8>();
-            assert!(!v1.is_null() && !v2.is_null());
-            fill(v1, K64, 11);
-            let heap2 = open(&device, From::Part(v2 as usize, SIZE)).expect("sec view open");
-            let buf2 = place(&device, &heap2, 0, SIZE as u64).expect("sec view place");
-            let sr1 = rig.fetch(&buf2, 0, K64).is_ok_and(|g| same(v1, &g));
-            fill(v1, K64, 13);
-            let sr2 = rig.fetch(&buf2, 0, K64).is_ok_and(|g| same(v1, &g));
-            v1.cast::<[u32; 3]>().write([40, 2, 0]);
-            let ssh = rig.shade(buf2.GetGPUVirtualAddress());
-            let sgot = v1.cast::<[u32; 3]>().read();
-            eprintln!("SECTION MapViewOfFile(2 views): read1={sr1} read_after_cpu={sr2} shade={ssh:?} uav_result={sgot:?}");
-            // 3) MapViewOfFile(1 view — same address v1!) + OpenExistingHeapFromAddress1
-            let heap3 = open(&device, From::Part(v1 as usize, SIZE)).expect("sec same-view open");
-            let buf3 = place(&device, &heap3, 0, SIZE as u64).expect("sec same-view place");
-            fill(v1, K64, 15);
-            let sr3 = rig.fetch(&buf3, 0, K64).is_ok_and(|g| same(v1, &g));
-            fill(v1, K64, 17);
-            let sr4 = rig.fetch(&buf3, 0, K64).is_ok_and(|g| same(v1, &g));
-            eprintln!("SECTION MapViewOfFile(same view): read1={sr3} read_after_cpu={sr4}");
-            drop(buf3);
-            drop(heap3);
-
-            drop(buf2);
-            drop(heap2);
-            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: v2.cast() });
-            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: v1.cast() });
-            windows_sys::Win32::Foundation::CloseHandle(sec);
-        }
-    }
-
     #[test]
     fn census_tells_private_memory_from_views() {
         // SAFETY: an allocation of the test's own.

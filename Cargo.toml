@@ -61,6 +61,8 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
+redundant_guards = "allow"
+doc_lazy_continuation = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
@@ -71,14 +73,23 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+opt-level = 3
 debug = "line-tables-only"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
-lto = false
-codegen-units = 16
+
+# Fast iteration build (~15-25s incremental on 6c/12t vs ~2m30s LTO release):
+# opt-level=2, multi-threaded codegen, incremental cache, no LTO, no PDB bloat.
+[profile.fast]
+inherits = "release"
+opt-level = 2
+debug = false
+lto = "off"
+codegen-units = 32
+incremental = true

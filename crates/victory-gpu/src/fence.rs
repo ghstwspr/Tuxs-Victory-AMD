@@ -3,11 +3,45 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+/// Monotonic microsecond clock for measuring title CPU waits on `ID3D12Fence`.
+fn now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// `[0]`: blocking `SetEventOnCompletion` registrations (`completed < value`),
+/// `[1]`: total microseconds from registration until `fence::set` wakes the event,
+/// `[2]`: longest single fence wait in microseconds since the last report line.
+static WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `[0]`: total `GetCompletedValue()` polls from title CPU threads,
+/// `[1]`: of those, polls that happened while the host GPU queue was idle.
+static POLL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn line(frames: f64) {
+    let n = WAIT_STATS[0].swap(0, Ordering::Relaxed);
+    let total_us = WAIT_STATS[1].swap(0, Ordering::Relaxed);
+    let max_us = WAIT_STATS[2].swap(0, Ordering::Relaxed);
+    let polls = POLL_STATS[0].swap(0, Ordering::Relaxed);
+    let idle_polls = POLL_STATS[1].swap(0, Ordering::Relaxed);
+    if n > 0 || polls > 0 {
+        tracing::info!(
+            "title CPU fence sync per frame: GetCompletedValue polls={:.0} ({:.0} while GPU idle); SetEventOnCompletion blocking={:.1} ({:.2} ms total, avg {:.2} ms, max {:.2} ms)",
+            polls as f64 / frames,
+            idle_polls as f64 / frames,
+            n as f64 / frames,
+            total_us as f64 / 1000.0 / frames,
+            if n > 0 { total_us as f64 / 1000.0 / n as f64 } else { 0.0 },
+            max_us as f64 / 1000.0
+        );
+    }
+}
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
@@ -35,8 +69,8 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs: `(wanted, handle, since_us)`.
+    waiters: Mutex<Vec<(u64, usize, u64)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -88,6 +122,11 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
+    POLL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    #[cfg(windows)]
+    if crate::host::card_is_idle() {
+        POLL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
@@ -123,7 +162,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    waiters.push((value, event as usize, now_us()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -133,13 +173,19 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-        }
-        !reached
-    });
+    if !waiters.is_empty() {
+        let now = now_us();
+        waiters.retain(|&(wanted, event, since)| {
+            let reached = wanted <= value;
+            if reached {
+                let waited = now.saturating_sub(since);
+                WAIT_STATS[1].fetch_add(waited, Ordering::Relaxed);
+                WAIT_STATS[2].fetch_max(waited, Ordering::Relaxed);
+                set_event(event);
+            }
+            !reached
+        });
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
