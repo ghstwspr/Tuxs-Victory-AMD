@@ -1,6 +1,6 @@
 # Tux's-Victory
 
-A high-performance, community-driven **GDK / D3D12.X compatibility layer and shader recompiler** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), engineered for **Linux (Wine / Proton + vkd3d-proton)** and **Windows 10/11 (native D3D12)** across **AMD, Intel, and NVIDIA hardware**.
+A high-performance, community-driven **GDK / D3D12.X compatibility layer and shader recompiler** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), engineered for **Linux (Wine / Proton + vkd3d-proton)** across **AMD, Intel, and NVIDIA hardware**.
 
 > **Asset Policy & License:** This repository contains **no game files, executables, shaders, or proprietary assets**. Everything runs strictly from locally supplied user files. Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)); see [docs/asset-policy.md](docs/asset-policy.md). Not affiliated with or endorsed by any game developer or publisher.
 
@@ -8,7 +8,7 @@ A high-performance, community-driven **GDK / D3D12.X compatibility layer and sha
 
 ## Hardware Compatibility (AMD, Intel & NVIDIA)
 
-> **Note on Reference Benchmarks:** Our public development benchmarks are captured on a mid-range **6-core / 12-thread AMD Ryzen 5 3600X + Radeon RX 6700 XT (12 GB)** Linux rig to prove strong performance without flagship hardware. **Tux's-Victory is NOT locked to that rig** — the builds work across a wide range of **AMD and Intel CPUs** and **AMD, NVIDIA, and Intel GPUs** on both **Linux** and **Windows**.
+> **Note on Reference Benchmarks:** Our public development benchmarks are captured on a mid-range **6-core / 12-thread AMD Ryzen 5 3600X + Radeon RX 6700 XT (12 GB)** Linux rig to prove strong performance without flagship hardware. **Tux's-Victory is NOT locked to that rig** — the builds work across a wide range of **AMD and Intel CPUs** and **AMD, NVIDIA, and Intel GPUs** on **Linux**.
 
 ### Choosing Your Binary Build
 
@@ -19,11 +19,11 @@ A high-performance, community-driven **GDK / D3D12.X compatibility layer and sha
 
 ### GPU & OS Compatibility
 
-| GPU Vendor | Supported Hardware | Linux Stack | Windows Stack |
+| GPU Vendor | Supported Hardware | Linux Stack |
 | :--- | :--- | :--- | :--- |
-| **AMD Radeon** | RDNA 1 (RX 5000), RDNA 2 (RX 6000 / Steam Deck / 680M), RDNA 3 (RX 7000 / 780M / 890M / 8060S), RDNA 4 (RX 9000) | Wine 11.23+ (or Proton) + `vkd3d-proton` + Mesa **RADV 26+** | Native Windows 10/11 D3D12 (Adrenalin drivers) |
-| **NVIDIA GeForce** | RTX 20 / 30 / 40 / 50 series (and GTX 16 series, 8 GB+ VRAM recommended) | Wine 11.23+ (or Proton) + `vkd3d-proton` + NVIDIA Vulkan driver | Native Windows 10/11 D3D12 (Game Ready drivers) |
-| **Intel Arc** | Arc A-Series (Alchemist), B-Series (Battlemage), and Arc iGPUs (Core Ultra) | Wine 11.23+ (or Proton) + `vkd3d-proton` + Mesa **ANV** | Native Windows 10/11 D3D12 (Intel Arc drivers) |
+| **AMD Radeon** | RDNA 1 (RX 5000), RDNA 2 (RX 6000 / Steam Deck / 680M), RDNA 3 (RX 7000 / 780M / 890M / 8060S), RDNA 4 (RX 9000) | Wine 11.23+ (or Proton) + `vkd3d-proton` + Mesa **RADV 26+** |
+| **NVIDIA GeForce** | RTX 20 / 30 / 40 / 50 series (and GTX 16 series, 8 GB+ VRAM recommended) | Wine 11.23+ (or Proton) + `vkd3d-proton` + NVIDIA Vulkan driver |
+| **Intel Arc** | Arc A-Series (Alchemist), B-Series (Battlemage), and Arc iGPUs (Core Ultra) | Wine 11.23+ (or Proton) + `vkd3d-proton` + Mesa **ANV** |
 
 * **RAM / VRAM:** 16 GB system RAM minimum (32 GB recommended for comfortable OS headroom). 12 GB+ VRAM runs full texture budgets (`VICTORY_TEXTURE_BUDGET_MB=6144`); for 8 GB VRAM GPUs, lower `VICTORY_TEXTURE_BUDGET_MB=3072` and `VICTORY_CARD_BUFFERS_MB=512`.
 * **CPU Scaling:** Because the runtime is predominantly CPU-bound on 6-core chips (reference RX 6700 XT GPU render time is only `21.7 ms/frame` at 1080p), faster **8-core+ CPUs** (AMD Zen 3/4/5 or Intel 12th–14th Gen / Core Ultra) scale cleanly above our reference 6-core benchmark numbers. On 8C/16T+ CPUs you can raise `VICTORY_THIN_THREADS=6` or `8`.
@@ -35,7 +35,7 @@ A high-performance, community-driven **GDK / D3D12.X compatibility layer and sha
 Both **controllers** and **keyboard + mouse** work out of the box and are verified directly against `crates/victory-hle/src/modules/gameinput.rs`.
 
 ### Controllers (XInput)
-* **Supported Controllers:** Xbox One / Series X\|S (native), PlayStation DualSense & DualShock 4 (native via Linux `hid-playstation` + Wine XInput, Steam Input, or DS4Windows on Windows), Nintendo Switch Pro, and integrated handheld controls (Steam Deck, ROG Ally, Legion Go).
+* **Supported Controllers:** Xbox One / Series X\|S (native), PlayStation DualSense & DualShock 4 (native via Linux `hid-playstation` + Wine XInput, Steam Input, Nintendo Switch Pro, and integrated handheld controls (Steam Deck, ROG Ally, Legion Go).
 * **Up to 4 XInput slots** with hardware vibration/rumble (`XInputSetState`).
 * **Seamless Controller + Keyboard Hot-Swap (`VICTORY_ONE_PAD=1`, enabled by default):** Merges all connected host controllers together with the keyboard/mouse stand-in pad into one always-present gamepad. You can start on keyboard and pick up a controller mid-session (or use both) without triggering "controller disconnected" popups. Set `VICTORY_ONE_PAD=0` to expose each host controller slot as a separate device.
 * **Linux / Wine Note:** Ensure `xinput1_4` is left on Wine's built-in implementation so Linux `hidraw`/`evdev` gamepads map straight through to XInput.
@@ -111,7 +111,7 @@ Measured on our reference mid-range Linux system (**Ryzen 5 3600X 6C/12T + RX 67
 
 ### Using a Prebuilt Release Zip
 1. Download **`tuxs-victory-20261130-s64f-x86_64-v3.zip`** (works on **all Intel & AMD AVX2 CPUs**; AMD Zen 2+ users may optionally choose **`tuxs-victory-20261130-s64f-znver2.zip`**).
-2. Extract `victory.exe` (and on Linux/Wine, keep the bundled `d3d12.dll`, `d3d12core.dll`, and `dxgi.dll` next to `victory.exe`; on native Windows, use Windows' own system D3D12 DLLs and only keep `victory.exe`).
+2. Extract `victory.exe` (and on Linux/Wine, keep the bundled `d3d12.dll`, `d3d12core.dll`, and `dxgi.dll` next to `victory.exe`).
 3. Run from your local title directory:
    ```bash
    # Linux / Wine (with vkd3d-proton DLLs beside victory.exe):
@@ -121,15 +121,11 @@ Measured on our reference mid-range Linux system (**Ryzen 5 3600X 6C/12T + RX 67
      VICTORY_WINE_PRIVATE_32BIT=1 VICTORY_SHADER_OPT=4031 \
      wine /path/to/victory.exe run --console series-x --execute /path/to/title.exe
    ```
-   ```powershell
-   # Windows 10/11 (native D3D12 — delete bundled vkd3d-proton DLLs if present):
-   .\victory.exe run --console series-x --execute "D:\Path\To\title.exe"
-   ```
-   *(Optional: pre-compile shaders once with `victory.exe shaders /path/to/shaders.rpf` to eliminate live shader compilation stalls.)*
+
 
 ### Building From Source
 
-Requires Rust (`rust-toolchain.toml` pins the tested toolchain) and either the MinGW-w64 cross-toolchain on Linux (`x86_64-pc-windows-gnu`) or MSVC Build Tools on Windows (`x86_64-pc-windows-msvc`).
+Requires Rust (`rust-toolchain.toml` pins the tested toolchain) and either the MinGW-w64 cross-toolchain on Linux (`x86_64-pc-windows-gnu`).
 
 ```bash
 # Portable AMD + Intel build (x86-64-v3, recommended for distribution):
@@ -138,8 +134,6 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target x86_64-pc-win
 # AMD Zen 2–5 tuned build:
 RUSTFLAGS="-C target-cpu=znver2" cargo build --release --target x86_64-pc-windows-gnu -p victory
 
-# Native Windows build (MSVC):
-cargo build --release -p victory
 ```
 
 ---
