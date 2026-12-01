@@ -268,17 +268,24 @@ extern "system" fn check_feature_support(
     data: *mut c_void,
     size: u32,
 ) -> HRESULT {
+    let host_fidelityfx = crate::external::host_fidelityfx_enabled();
     const OPTIONS_QUERY: u32 = 0;
     const ARCHITECTURE: u32 = 1;
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const SHADER_MODEL: u32 = 7;
+    const OPTIONS1: u32 = 8;
+    const OPTIONS4: u32 = 23;
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        SHADER_MODEL if host_fidelityfx => 4,
+        OPTIONS1 if host_fidelityfx => 24,
+        OPTIONS4 if host_fidelityfx => 12,
         _ => {
             tracing::warn!(feature, size, "device feature query not implemented");
             return E_NOTIMPL;
@@ -318,6 +325,26 @@ extern "system" fn check_feature_support(
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
+            S_OK
+        }
+        SHADER_MODEL => {
+            // SAFETY: checked size and non-null.
+            let q = unsafe { &mut *data.cast::<u32>() };
+            *q = (*q).min(0x66);
+            S_OK
+        }
+        OPTIONS1 => {
+            let lanes = crate::console::current().compute_units() * 64;
+            // SAFETY: checked size and non-null.
+            unsafe {
+                data.cast::<[u32; 6]>()
+                    .write_unaligned([1, 32, 64, lanes, 1, 1])
+            };
+            S_OK
+        }
+        OPTIONS4 => {
+            // SAFETY: checked size and non-null. Native 16-bit shader operations.
+            unsafe { data.cast::<[u32; 3]>().write_unaligned([0, 0, 1]) };
             S_OK
         }
         _ => feature_levels(data),

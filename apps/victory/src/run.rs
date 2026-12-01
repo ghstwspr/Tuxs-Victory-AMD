@@ -57,6 +57,23 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    #[cfg(windows)]
+    {
+        let ffx_dir = std::env::var_os("VICTORY_FIDELITYFX_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let fg_on = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "4"));
+                if !fg_on {
+                    return None;
+                }
+                let beside = std::env::current_exe().ok()?.parent()?.join("fidelityfx");
+                beside.is_dir().then_some(beside)
+            });
+        victory_hle::modules::fidelityfx::use_host_dir(ffx_dir.as_deref());
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -264,7 +281,13 @@ pub fn run(
     if execute && !native_1440p {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe {
+            victory_loader::resolution::apply_asked(
+                image.base(),
+                size,
+                victory_hle::modules::fidelityfx::serving(),
+            )
+        };
     }
     // Optional RAGE 9 engine-level graphics quality controls (all off by default;
     // opt-in via VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_LOW_SHADOWS, etc.).

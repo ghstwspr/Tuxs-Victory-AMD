@@ -675,7 +675,7 @@ fn sweep_now() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
-        trim_spare_chunks();
+        trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
         if crate::residency::critical_commit() {
             trim_upload_pool(24 << 20);
         } else {
@@ -1712,18 +1712,117 @@ pub(crate) struct HostList {
 }
 
 thread_local! {
-    /// 2-entry L0 fast cache for `HostList::keep`: catches consecutive
-    /// `(in_place_buffer, backing_heap)` pairs in 2 register compares.
-    static KEEP_LAST: [std::cell::Cell<(u64, usize)>; 2] =
-        [const { std::cell::Cell::new((0, 0)) }; 2];
-    /// Lock-free 1024-slot direct-mapped cache of `(list_tag, raw_com_ptr)`
-    /// already kept on the current command list recording (`16 KiB`, zero `RefCell`).
-    static KEEP_TLS: [std::cell::Cell<(u64, usize)>; 1024] =
-        [const { std::cell::Cell::new((0, 0)) }; 1024];
-    /// Lock-free 512-slot direct-mapped cache of `(list_ptr, refresh_gen, shadow_ptr, addr, len)`
-    /// already queued in `defer_refresh` for the current recording epoch.
-    static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 512]> =
-        const { std::cell::RefCell::new([(0, 0, 0, 0, 0); 512]) };
+    /// L1D-resident (4 KiB) 2-way set-associative cache + 2-slot MRU for
+    /// `HostList::keep` (single TLS lookup, zero `RefCell`).
+    static KEEP_CACHE: KeepTlsCache = KeepTlsCache::new();
+    /// L1D-resident (8 KiB) 2-way set-associative cache + 2-slot MRU for
+    /// `HostList::defer_refresh`, keeping all probes inside 1 TLS lookup and
+    /// well within Zen 2 L1D without direct-mapped conflict thrash.
+    static REFRESH_CACHE: RefreshTlsCache = RefreshTlsCache::new();
+}
+
+struct KeepTlsCache {
+    last: [std::cell::Cell<(u64, usize)>; 2],
+    sets: [[std::cell::Cell<(u64, usize)>; 2]; 128],
+}
+
+impl KeepTlsCache {
+    const fn new() -> Self {
+        Self {
+            last: [const { std::cell::Cell::new((0, 0)) }; 2],
+            sets: [const { [const { std::cell::Cell::new((0, 0)) }; 2] }; 128],
+        }
+    }
+
+    #[inline]
+    fn check(&self, set: usize, entry: (u64, usize)) -> bool {
+        if self.last[0].get() == entry || self.last[1].get() == entry {
+            return true;
+        }
+        let pair = &self.sets[set];
+        if pair[0].get() == entry {
+            let prev = self.last[0].get();
+            self.last[0].set(entry);
+            self.last[1].set(prev);
+            return true;
+        }
+        if pair[1].get() == entry {
+            pair[1].set(pair[0].get());
+            pair[0].set(entry);
+            let prev = self.last[0].get();
+            self.last[0].set(entry);
+            self.last[1].set(prev);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&self, set: usize, entry: (u64, usize)) {
+        let pair = &self.sets[set];
+        let p0 = pair[0].get();
+        if p0 != entry {
+            pair[1].set(p0);
+            pair[0].set(entry);
+        }
+        let prev = self.last[0].get();
+        if prev != entry {
+            self.last[1].set(prev);
+            self.last[0].set(entry);
+        }
+    }
+}
+
+struct RefreshTlsCache {
+    last: [std::cell::Cell<(u64, usize, usize, usize)>; 2],
+    sets: [[std::cell::Cell<(u64, usize, usize, usize)>; 2]; 128],
+}
+
+impl RefreshTlsCache {
+    const fn new() -> Self {
+        Self {
+            last: [const { std::cell::Cell::new((0, 0, 0, 0)) }; 2],
+            sets: [const { [const { std::cell::Cell::new((0, 0, 0, 0)) }; 2] }; 128],
+        }
+    }
+
+    #[inline]
+    fn check(&self, set: usize, entry: (u64, usize, usize, usize)) -> bool {
+        if self.last[0].get() == entry || self.last[1].get() == entry {
+            return true;
+        }
+        let pair = &self.sets[set];
+        if pair[0].get() == entry {
+            let prev = self.last[0].get();
+            self.last[0].set(entry);
+            self.last[1].set(prev);
+            return true;
+        }
+        if pair[1].get() == entry {
+            pair[1].set(pair[0].get());
+            pair[0].set(entry);
+            let prev = self.last[0].get();
+            self.last[0].set(entry);
+            self.last[1].set(prev);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&self, set: usize, entry: (u64, usize, usize, usize)) {
+        let pair = &self.sets[set];
+        let p0 = pair[0].get();
+        if p0 != entry {
+            pair[1].set(p0);
+            pair[0].set(entry);
+        }
+        let prev = self.last[0].get();
+        if prev != entry {
+            self.last[1].set(prev);
+            self.last[0].set(entry);
+        }
+    }
 }
 
 /// How long to wait before attempt `attempt + 1` of making a prelude, after
@@ -2778,17 +2877,26 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// Warm scratch chunks retained under non-critical host pressure so
+/// in-flight command lists do not immediately reallocate hundreds of
+/// committed buffers per second.
+const WARM_SPARE: u64 = 128 << 20;
+
+/// Lets go of the oldest idle scratch chunks down to `keep` bytes when the
+/// system is short of memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
+fn trim_spare_chunks_to(keep: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        let mut n = 0;
+        while n < spare.kept.len() && spare.bytes > keep {
+            spare.bytes -= spare.kept[n].1;
+            n += 1;
+        }
+        if n == 0 {
             return;
         }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
+        spare.low = spare.low.min(spare.bytes);
+        spare.kept.drain(..n).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -3237,6 +3345,10 @@ struct Deferred {
     /// 2-slot fast cache ahead of `refreshed` for consecutive identical ranges.
     last_refreshed: [(usize, usize, usize); 2],
     last_refreshed_cursor: usize,
+    /// Last 4 `(shadow_ptr, copies_idx)` `Step::Refresh` entries since the last
+    /// title write / GPU write, for cross-shadow range coalescing without cloning `Arc<Shadow>`.
+    recent_refresh: [(usize, u32); 4],
+    recent_refresh_cursor: usize,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3332,6 +3444,8 @@ impl Deferred {
         self.refreshed.clear();
         self.last_refreshed = [(0, 0, 0); 2];
         self.last_refreshed_cursor = 0;
+        self.recent_refresh = [(0, 0); 4];
+        self.recent_refresh_cursor = 0;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3361,6 +3475,8 @@ impl Deferred {
         self.refreshed.clear();
         self.last_refreshed = [(0, 0, 0); 2];
         self.last_refreshed_cursor = 0;
+        self.recent_refresh = [(0, 0); 4];
+        self.recent_refresh_cursor = 0;
         self.gpu_written.clear();
         self.filled.clear();
         self.textures.clear();
@@ -6753,6 +6869,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut cleanup_cards = Vec::new();
+        let mut cleanup_owns = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -6761,14 +6879,12 @@ impl Host {
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host(), true);
                     }
-                    let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        cleanup_cards.push(card);
                     }
                     if let Some(own) = flight.own {
-                        own.landed();
+                        cleanup_owns.push(own);
                     }
-                    crate::land::spent(crate::land::stat::RB_DONE, done_from);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -6781,6 +6897,16 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if !cleanup_cards.is_empty() || !cleanup_owns.is_empty() {
+            let done_from = std::time::Instant::now();
+            for card in cleanup_cards {
+                self.card_done(card);
+            }
+            for own in cleanup_owns {
+                own.landed();
+            }
+            crate::land::spent(crate::land::stat::RB_DONE, done_from);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -7796,6 +7922,7 @@ impl Host {
             if this_has_non_refresh {
                 any_non_refresh = true;
             }
+            crate::framegen::inputs::submitting(list);
             if !batch.front || any_non_refresh || cfg!(feature = "diagnostics") {
                 list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             }
@@ -9035,6 +9162,40 @@ impl HostList {
         }
     }
 
+    /// The states this list has `copy` in at its start and where it is now,
+    /// if it names it.
+    pub(crate) fn states_of(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<(u32, u32)> {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|(first, last, _)| (*first, *last))
+    }
+
+    /// As [`HostList::settle`], returning the barrier to record instead of
+    /// recording it (frame generation batches its own).
+    pub(crate) fn move_texture(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let wanted = legal_for(copy.flags(), wanted);
+        self.changed_something();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((wanted, wanted, copy.clone()));
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                (before != wanted).then_some(before)
+            }
+        }?;
+        Some(transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(wanted as i32),
+        ))
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
@@ -9282,8 +9443,11 @@ impl HostList {
 
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
+    #[inline]
     pub(crate) fn twins_written(&self) {
-        if !self.twins_writing.swap(false, Ordering::AcqRel) {
+        if !self.twins_writing.load(Ordering::Relaxed)
+            || !self.twins_writing.swap(false, Ordering::AcqRel)
+        {
             return;
         }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -9712,42 +9876,57 @@ impl HostList {
         let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let list_ptr = std::ptr::from_ref(self) as usize;
         let rgen = self.refresh_gen.load(Ordering::Acquire);
-        let tls_idx = ((list_ptr ^ shadow_ptr ^ address.rotate_left(17) ^ len.rotate_left(33))
+        let tag = (list_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rgen;
+        let entry = (tag, shadow_ptr, address, len);
+        let set = ((list_ptr ^ shadow_ptr ^ address.rotate_left(17) ^ len.rotate_left(33))
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            >> 55) as usize;
-        let hit = REFRESH_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, rgen, shadow_ptr, address, len));
-        if hit {
+            >> 57) as usize;
+        if REFRESH_CACHE.with(|c| c.check(set, entry)) {
             return;
         }
         let mut deferred = self.deferred();
         let key = (shadow_ptr, address, len);
         if deferred.last_refreshed[0] == key || deferred.last_refreshed[1] == key {
-            REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
+            drop(deferred);
+            REFRESH_CACHE.with(|c| c.insert(set, entry));
             return;
         }
         let slot = deferred.last_refreshed_cursor & 1;
         deferred.last_refreshed[slot] = key;
         deferred.last_refreshed_cursor = deferred.last_refreshed_cursor.wrapping_add(1);
         if deferred.refreshed.insert(key) {
-            if let Some(Step::Refresh(prev_shadow, prev_addr, prev_len)) = deferred.copies.last_mut()
-                && std::sync::Arc::ptr_eq(prev_shadow, shadow)
-            {
-                let prev_end = *prev_addr + *prev_len;
-                let end = address + len;
-                if address <= prev_end && *prev_addr <= end {
-                    let lo = (*prev_addr).min(address);
-                    let hi = prev_end.max(end);
-                    *prev_addr = lo;
-                    *prev_len = hi - lo;
-                    REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
-                    return;
+            let end = address + len;
+            let mut merged = false;
+            let recent = deferred.recent_refresh;
+            for (r_ptr, r_idx) in recent {
+                if r_ptr == shadow_ptr
+                    && let Some(Step::Refresh(prev_shadow, prev_addr, prev_len)) =
+                        deferred.copies.get_mut(r_idx as usize)
+                    && std::sync::Arc::ptr_eq(prev_shadow, shadow)
+                {
+                    let prev_end = *prev_addr + *prev_len;
+                    if address <= prev_end && *prev_addr <= end {
+                        let lo = (*prev_addr).min(address);
+                        let hi = prev_end.max(end);
+                        *prev_addr = lo;
+                        *prev_len = hi - lo;
+                        merged = true;
+                        break;
+                    }
                 }
             }
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+            if !merged {
+                let idx = deferred.copies.len() as u32;
+                deferred
+                    .copies
+                    .push(Step::Refresh(shadow.clone(), address, len));
+                let rslot = deferred.recent_refresh_cursor & 3;
+                deferred.recent_refresh[rslot] = (shadow_ptr, idx);
+                deferred.recent_refresh_cursor = deferred.recent_refresh_cursor.wrapping_add(1);
+            }
         }
-        REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
+        drop(deferred);
+        REFRESH_CACHE.with(|c| c.insert(set, entry));
     }
 
     /// Schedules a GPU `CopyBufferRegion` in this list's prelude from a
@@ -9784,6 +9963,7 @@ impl HostList {
                 let key = (std::sync::Arc::as_ptr(shadow) as usize, a, n);
                 if deferred.gpu_written.insert(key) || !once {
                     deferred.copies.push(Step::GpuWrite(shadow.clone(), a, n));
+                    deferred.recent_refresh = [(0, 0); 4];
                 }
             }
             return;
@@ -9792,6 +9972,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.recent_refresh = [(0, 0); 4];
         }
     }
 
@@ -10172,40 +10353,22 @@ impl HostList {
         let kgen = self.keep_gen.load(Ordering::Acquire);
         let tag = (list_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ kgen;
         let entry = (tag, raw);
-        let hit_l0 = KEEP_LAST.with(|c| c[0].get() == entry || c[1].get() == entry);
-        if hit_l0 {
-            return;
-        }
-        let tls_idx = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
-        let hit = KEEP_TLS.with(|c| c[tls_idx].get() == entry);
-        if hit {
-            KEEP_LAST.with(|c| {
-                let prev = c[0].get();
-                c[0].set(entry);
-                c[1].set(prev);
-            });
+        let set = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize;
+        if KEEP_CACHE.with(|c| c.check(set, entry)) {
             return;
         }
         let mut d = self.deferred();
         if d.kept_recent.contains(&raw) {
-            KEEP_TLS.with(|c| c[tls_idx].set(entry));
-            KEEP_LAST.with(|c| {
-                let prev = c[0].get();
-                c[0].set(entry);
-                c[1].set(prev);
-            });
+            drop(d);
+            KEEP_CACHE.with(|c| c.insert(set, entry));
             return;
         }
         let slot = d.kept_cursor & 3;
         d.kept_recent[slot] = raw;
         d.kept_cursor = d.kept_cursor.wrapping_add(1);
         if !d.kept_seen.insert(raw) {
-            KEEP_TLS.with(|c| c[tls_idx].set(entry));
-            KEEP_LAST.with(|c| {
-                let prev = c[0].get();
-                c[0].set(entry);
-                c[1].set(prev);
-            });
+            drop(d);
+            KEEP_CACHE.with(|c| c.insert(set, entry));
             return;
         }
         // SAFETY: every `windows::core::Interface` is a valid COM `IUnknown*`;
@@ -10214,12 +10377,8 @@ impl HostList {
         if let Some(unknown) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw_ptr) } {
             d.kept.push(unknown.clone());
         }
-        KEEP_TLS.with(|c| c[tls_idx].set(entry));
-        KEEP_LAST.with(|c| {
-            let prev = c[0].get();
-            c[0].set(entry);
-            c[1].set(prev);
-        });
+        drop(d);
+        KEEP_CACHE.with(|c| c.insert(set, entry));
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -10695,7 +10854,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -12259,6 +12418,50 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
+    /// AMD FidelityFX frame generation on this presenter's swap chain (`crate::framegen`).
+    framegen: Option<crate::framegen::Presentation>,
+}
+
+/// True when running under Wine/Proton (detects `ntdll.dll!wine_get_version`).
+fn running_on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: static NUL-terminated names.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Frame generation's presents sent ahead as others are: on under Wine unless
+/// `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere).
+fn framegen_sent_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => running_on_wine(),
+    })
+}
+
+/// Whether frame generation's HUD-less colour is the base plane when the
+/// title's UI plane is composed over it (`VICTORY_FG_BASE_HUDLESS=0` disables).
+fn base_hudless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_BASE_HUDLESS").is_none_or(|v| v != "0"))
+}
+
+/// Sync interval passed to `Present` when frame generation is active
+/// (`VICTORY_FG_VSYNC=0` presents with SyncInterval=0 for unlocked pacing;
+/// default `1` paces against display VSync).
+fn fg_sync_interval() -> u32 {
+    static INTERVAL: OnceLock<u32> = OnceLock::new();
+    *INTERVAL.get_or_init(|| match std::env::var("VICTORY_FG_VSYNC").as_deref() {
+        Ok("0") => 0,
+        _ => 1,
+    })
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -12813,6 +13016,9 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(fg) = &mut p.framegen {
+                fg.disable(&p.swap_chain);
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -12865,6 +13071,7 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            let read_now = read_now || (p.framegen.is_some() && !framegen_sent_ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -12876,6 +13083,9 @@ impl Host {
             } else {
                 None
             };
+            if p.framegen.is_some() {
+                crate::framegen::inputs::empty_idle(&mut p.ahead, slot, FINISHED.load(Ordering::Acquire));
+            }
             let copy = match slot {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
@@ -12987,6 +13197,17 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            if let Some(fg) = &mut p.framegen {
+                let base = texture.GetDesc();
+                let base_fits = base.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && base.Width == u64::from(width)
+                    && base.Height == height;
+                if composed && base_fits && base_hudless() {
+                    fg.keep_hudless(&self.device, copy, texture, state, [width, height]);
+                } else {
+                    fg.keep_hudless(&self.device, copy, &back, D3D12_RESOURCE_STATE_COPY_DEST, [width, height]);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
@@ -13010,6 +13231,10 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let generated = match &mut p.framegen {
+                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
+                None => false,
+            };
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -13035,15 +13260,19 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let mut status = p.swap_chain.Present(
-                0,
-                if p.presents_tearing {
-                    DXGI_PRESENT_ALLOW_TEARING
-                } else {
-                    DXGI_PRESENT(0)
-                },
-            );
-            if status.is_err() && p.presents_tearing {
+            let mut status = if generated {
+                p.swap_chain.Present(fg_sync_interval(), DXGI_PRESENT(0))
+            } else {
+                p.swap_chain.Present(
+                    0,
+                    if p.presents_tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT(0)
+                    },
+                )
+            };
+            if !generated && status.is_err() && p.presents_tearing {
                 tracing::warn!(
                     code = %status,
                     frame,
@@ -13054,6 +13283,17 @@ impl Host {
             } else if status.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %status, frame, "a present was refused (logged once)");
+            }
+            if let Some(fg) = &mut p.framegen {
+                fg.count_shown(&p.swap_chain);
+            }
+            if generated && let Some(fg) = &mut p.framegen {
+                if status.is_ok() {
+                    fg.presented(&p.swap_chain, frame);
+                } else {
+                    tracing::warn!(?status, frame, "FidelityFX frame generation: present failed; off");
+                    fg.disable(&p.swap_chain);
+                }
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
@@ -13106,12 +13346,27 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, framegen) = match crate::framegen::enabled()
+                .then(|| {
+                    let fg_desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Flags: 0,
+                        ..desc
+                    };
+                    crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &fg_desc)
+                })
+                .flatten()
+            {
+                Some((swap_chain, fg)) => (swap_chain, Some(fg)),
+                None => (
+                    factory
+                        .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                    None,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, framegen = framegen.is_some(), "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -13126,9 +13381,10 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
-                tearing,
-                presents_tearing: tearing,
+                tearing: if framegen.is_some() { false } else { tearing },
+                presents_tearing: if framegen.is_some() { false } else { tearing },
                 present_refused: false,
+                framegen,
             })
         }
     }

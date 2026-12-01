@@ -2549,7 +2549,7 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -3375,15 +3375,39 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    // Fast read-lock O(1) hit path: avoids exclusive lock contention on every
-    // placed-texture lookup once created.
+    // Lock-free 128-slot TLS cache in front of append-only `placed_textures_map`
+    // (entries are never removed): eliminates global RwLock bounces across list/heap threads.
     #[cfg(not(feature = "diagnostics"))]
-    {
+    let tls_slot = {
+        const SLOTS: usize = 128;
+        thread_local! {
+            static PLACED_TEX_TLS: std::cell::RefCell<Box<[(u64, [u32; 14], usize); SLOTS]>> =
+                std::cell::RefCell::new(vec![(0u64, [0u32; 14], 0usize); SLOTS].into_boxed_slice().try_into().unwrap());
+        }
+        let h = address
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(desc[0]) | (u64::from(desc[2]) << 32))
+            ^ (u64::from(desc[4]) | (u64::from(desc[5]) << 32)).rotate_left(19);
+        let slot = ((h.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize;
+        let hit = PLACED_TEX_TLS.with(|cell| {
+            let cache = cell.borrow();
+            let e = &cache[slot];
+            (e.2 != 0 && e.0 == address && e.1 == *desc).then_some(e.2 as This)
+        });
+        if let Some(r) = hit {
+            return Some(r);
+        }
         let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
         if let Some(&r) = map.get(&(address, *desc)) {
+            PLACED_TEX_TLS.with(|cell| {
+                cell.borrow_mut()[slot] = (address, *desc, r);
+            });
             return Some(r as This);
         }
-    }
+        slot
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = tls_slot;
     let mut map = placed_textures_map().write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`; diagnostics-only to avoid a global mutex

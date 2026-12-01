@@ -1,7 +1,8 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
-//! Other profiles keep the title's own console DLLs.
+//! holds one (`VICTORY_FIDELITYFX_DIR`). Without it, or if it offers no
+//! upscaler for the host GPU, this module stays out of the registry and the
+//! title's own console DLLs run as before.
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
 //! over chains of descriptions, each starting with a type id and the next
@@ -12,16 +13,18 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! effects the title asks for (frame generation) are refused. A diagnostics
+//! build generates frames itself from the upscale's depth and motion
+//! vectors with `VICTORY_FIDELITYFX_FRAMEGEN=1` (`victory_gpu::external::
+//! frame_generation_inputs`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -44,11 +47,16 @@ const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const CONSOLE_BACKEND: u64 = 0x100_0002;
 const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (SDK 2.x `ffx_api.h`): a create chain
+/// with it makes that version of the upscaler, not the DLL's newest.
 const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
-const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
-const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
+const GLOBAL_DEBUG: u64 = 1;
+const UPSCALE_RATIO: u64 = 0x1_0002;
+const RENDER_SIZE: u64 = 0x1_0003;
+const JITTER_PHASES: u64 = 0x1_0004;
+const JITTER_OFFSET: u64 = 0x1_0005;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -96,20 +104,23 @@ struct DispatchUpscale {
     header: Header,
     list: *mut c_void,
     resources: [Resource; 7],
-    jitter: [f32; 2],
-    motion_scale: [f32; 2],
-    render_size: [u32; 2],
-    upscale_size: [u32; 2],
-    settings: [u32; 10],
+    rest: [u32; 18],
 }
 
-const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
-const _: () = assert!(size_of::<Resource>() == 0x30);
-const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
+// FidelityFX SDK v2.4.0, upscalers/include/ffx_upscale.h.
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(size_of::<CreateUpscale>() == 0x30);
+    assert!(size_of::<Resource>() == 0x30);
+    assert!(size_of::<DispatchUpscale>() == 0x1b0);
+    assert!(offset_of!(DispatchUpscale, list) == 0x10);
+    assert!(offset_of!(DispatchUpscale, resources) == 0x18); // color
+    assert!(offset_of!(DispatchUpscale, rest) == 0x168); // jitterOffset
+};
 
 /// The versions a backend offers: count in and out, ids, names.
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct GetVersions {
     header: Header,
     create_kind: u64,
@@ -120,27 +131,104 @@ struct GetVersions {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct MemoryUsageWithDevice {
-    header: Header,
-    device: *mut c_void,
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-    flags: u32,
-    usage: *mut c_void,
-}
-
-#[repr(C)]
 struct ProviderVersion {
     header: Header,
     id: u64,
     name: *const c_char,
 }
 
+/// `ffxOverrideVersion`: the version to make, by an id the versions query
+/// gave.
 #[repr(C)]
 struct OverrideVersion {
     header: Header,
     id: u64,
+}
+
+const _: () = assert!(size_of::<OverrideVersion>() == 0x18);
+
+/// The jitter phase count query. The title divides by the answer every frame
+/// and looks at no return code (`victory_loader::resolution`'s notes).
+#[repr(C)]
+struct JitterPhases {
+    header: Header,
+    render_width: u32,
+    output_width: u32,
+    count: *mut i32,
+}
+
+/// The jitter offset query: the frame's place among the phases, two floats.
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    phases: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+const _: () = assert!(size_of::<JitterPhases>() == 0x20 && size_of::<JitterOffset>() == 0x28);
+
+/// FidelityFX's phase count, 8 x (output / render)^2 cut to a whole number,
+/// but never below 1.
+fn phase_count(render_width: u32, output_width: u32) -> i32 {
+    if render_width == 0 {
+        return 1;
+    }
+    let ratio = output_width as f32 / render_width as f32;
+    ((8.0 * ratio * ratio) as i32).max(1)
+}
+
+/// FidelityFX's jitter: Halton sequences of bases 2 and 3, less a half.
+fn jitter(index: i32, phases: i32) -> [f32; 2] {
+    let at = index.rem_euclid(phases.max(1)) as u32 + 1;
+    let halton = |base: u32| {
+        let (mut i, mut f, mut r) = (at, 1.0f32, 0.0f32);
+        while i > 0 {
+            f /= base as f32;
+            r += f * (i % base) as f32;
+            i /= base;
+        }
+        r - 0.5
+    };
+    [halton(2), halton(3)]
+}
+
+/// The host's answer to a phase count query (`code`, and what it wrote to
+/// `count`) kept if it is one the title can divide by; else ours. Whether the
+/// host's was kept.
+fn settle_phases(code: u32, count: &mut i32, render_width: u32, output_width: u32) -> bool {
+    let kept = code == OK && *count >= 1;
+    if !kept {
+        *count = phase_count(render_width, output_width);
+    }
+    kept
+}
+
+/// The upscaler version asked for: `VICTORY_FSR_VERSION` (`4`, `3`, or a
+/// full one such as `3.1.6`), else FSR 4 with the launcher's FSR 4
+/// (`FSR4_UPGRADE=1`) and FSR 3 without it.
+///
+/// The SDK's DLL makes its newest version unless told otherwise, and it
+/// offers FSR 4 on cards that cannot run it: an RX 6950 XT under Proton was
+/// given "4.1.1" with the launcher's FSR 4 off, and the world was black, the
+/// interface drawn (issue 7 of the public repository: also an RX 7900 XT).
+fn wanted_version() -> String {
+    std::env::var("VICTORY_FSR_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| if std::env::var("FSR4_UPGRADE").is_ok_and(|v| v == "1") { "4" } else { "3" }.into())
+}
+
+/// Of the versions the DLL offers (ids and names, as it lists them, newest
+/// first; the DLL marks its default with " *"), the first that is `wanted`
+/// or begins with `wanted` and a dot.
+fn pick_version<'a>(offered: &'a [(u64, String)], wanted: &str) -> Option<&'a (u64, String)> {
+    offered.iter().find(|(_, name)| {
+        let name = name.trim_end_matches('*').trim();
+        name == wanted || name.strip_prefix(wanted).is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -149,27 +237,15 @@ type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
 
 struct Host {
-    _library: Library,
     create: Create,
     destroy: Destroy,
     configure: Call,
     query: Call,
     dispatch: Call,
     device: ID3D12Device,
-    provider_id: u64,
-    /// The provider's version as the SDK names it (`4.1.2`, `3.1.5`).
-    provider_name: String,
-}
-
-struct Library(windows_sys::Win32::Foundation::HMODULE);
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: this owns the reference acquired by LoadLibraryExW.
-        unsafe {
-            windows_sys::Win32::Foundation::FreeLibrary(self.0);
-        }
-    }
+    /// The version every context is made with ([`wanted_version`]), if the
+    /// DLL offers it.
+    version: Option<(u64, String)>,
 }
 
 // SAFETY: D3D12 devices are free-threaded; the rest is code.
@@ -178,52 +254,6 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 static HOST: OnceLock<Host> = OnceLock::new();
-struct Context {
-    // Serializes recording and destruction for this particular temporal history.
-    live: Mutex<bool>,
-    first_dispatch: std::sync::Once,
-    // The FFX API requires pointers in the creation descriptor to remain
-    // live through destroy, including our replacement backend.
-    creation: CreateChain,
-}
-
-struct CreateChain {
-    description: Box<CreateUpscale>,
-    _backend: Box<Backend>,
-    _version: Box<OverrideVersion>,
-}
-
-// SAFETY: after Create, the boxed descriptors are retained immutably.
-// The device is held by Host; the remaining extension pointers belong
-// to the title under the FFX context lifetime contract.
-unsafe impl Send for CreateChain {}
-// SAFETY: as above, no thread mutates the retained descriptors.
-unsafe impl Sync for CreateChain {}
-
-static CONTEXTS: Mutex<BTreeMap<usize, Arc<Context>>> = Mutex::new(BTreeMap::new());
-
-fn fits(extent: [u32; 2], maximum: [u32; 2]) -> bool {
-    extent[0] != 0 && extent[1] != 0 && extent[0] <= maximum[0] && extent[1] <= maximum[1]
-}
-
-fn dispatch_output(
-    render: [u32; 2],
-    output: [u32; 2],
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-) -> Option<[u32; 2]> {
-    let output = if output == [0, 0] { max_output } else { output };
-    (fits(render, max_render) && fits(output, max_output) && fits(render, output)).then_some(output)
-}
-
-fn minimum_extent(index: usize, flags: u32, render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
-    match index {
-        6 => output,
-        2 if flags & DISPLAY_RESOLUTION_MOTION_VECTORS != 0 => output,
-        3 => [1, 1], // Optional exposure texture.
-        _ => render,
-    }
-}
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -232,19 +262,44 @@ macro_rules! once {
     }};
 }
 
-/// Select the PC provider before the title's import registry is initialized.
-pub fn use_host_dir(dir: &Path) -> Result<(), String> {
-    let (host, version) = load(dir)?;
-    HOST.set(host)
-        .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    if !is_fsr_4_1_2(&version) {
-        tracing::warn!(
-            version,
-            "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
+/// Serves the title's FidelityFX calls with the PC upscaler in `dir`
+/// (`VICTORY_FIDELITYFX_DIR`) if it offers one for the host GPU; else the
+/// title's own DLLs run. Call once, before the import registry is first
+/// used: it holds this module only when serving.
+pub fn use_host_dir(dir: Option<&Path>) {
+    let Some(dir) = dir else {
+        tracing::info!(
+            "no FidelityFX folder (VICTORY_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"
         );
+        return;
+    };
+    match load(dir) {
+        Ok((host, versions)) => {
+            tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
+            let _ = HOST.set(host);
+            victory_gpu::external::enable_host_fidelityfx();
+            if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+                && matches!(mode.as_str(), "1" | "4")
+            {
+                let res = victory_gpu::external::use_frame_generation(dir, mode == "4").or_else(|why| {
+                    if mode == "4" {
+                        tracing::info!("FidelityFX ML frame generation unavailable ({why}); trying FSR 3");
+                        victory_gpu::external::use_frame_generation(dir, false)
+                    } else {
+                        Err(why)
+                    }
+                });
+                match res {
+                    Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+                    Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+                }
+            }
+        }
+        Err(why) => tracing::warn!(
+            folder = %dir.display(),
+            "FidelityFX: {why}; the title's own DLLs run"
+        ),
     }
-    tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
-    Ok(())
 }
 
 /// Whether the host's FidelityFX serves the title's.
@@ -274,7 +329,6 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             std::io::Error::last_os_error()
         ));
     }
-    let library = Library(module);
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
@@ -282,33 +336,33 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             .ok_or_else(|| format!("{DLL} has no {}", name.to_string_lossy()))
     };
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
-    // SAFETY: the SDK's ffxQuery export, with its declared signature.
-    let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
             create: std::mem::transmute::<*const c_void, Create>(find(c"ffxCreateContext")?),
             destroy: std::mem::transmute::<*const c_void, Destroy>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, Call>(find(c"ffxConfigure")?),
-            query,
+            query: std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?),
             dispatch: std::mem::transmute::<*const c_void, Call>(find(c"ffxDispatch")?),
-            _library: library,
             device,
-            provider_id,
-            provider_name: version.clone(),
+            version: None,
         }
     };
-    Ok((host, version))
+    let mut host = host;
+    let offered = versions(&host)?;
+    let wanted = wanted_version();
+    host.version = pick_version(&offered, &wanted).cloned();
+    match &host.version {
+        Some((id, name)) => tracing::info!(wanted, name, id = format_args!("{id:#x}"), "FidelityFX: the upscaler version made"),
+        None => tracing::warn!(wanted, "FidelityFX: the DLL does not offer the upscaler version asked for (VICTORY_FSR_VERSION); its newest is made"),
+    }
+    let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+    Ok((host, names.join(", ")))
 }
 
-fn is_fsr_4_1_2(name: &str) -> bool {
-    name.strip_prefix("4.1.2")
-        .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
-}
-
-/// The SDK supplies the version id to put in the context creation chain.
-fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+/// The upscaler versions the host DLL offers for the host GPU, ids and
+/// names, as it lists them; an error if none.
+fn versions(host: &Host) -> Result<Vec<(u64, String)>, String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -316,72 +370,39 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             next: null_mut(),
         },
         create_kind: CREATE_UPSCALE,
-        device: device.as_raw(),
+        device: host.device.as_raw(),
         count: &mut count,
         ids: null_mut(),
         names: null_mut(),
     };
     // SAFETY: a version query naming the host device.
-    let code = unsafe { query_fn(null_mut(), &mut query.header) };
+    let code = unsafe { (host.query)(null_mut(), &mut query.header) };
     if code != OK || count == 0 {
         return Err(format!(
             "it offers no upscaler for the host GPU (code {code})"
         ));
     }
     let mut names = vec![null::<c_char>(); count as usize];
-    let mut ids = vec![0u64; names.len()];
+    let mut ids = vec![0u64; count as usize];
     query.names = names.as_mut_ptr();
     query.ids = ids.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
-    let code = unsafe { query_fn(null_mut(), &mut query.header) };
-    if code != OK {
-        return Err(format!(
-            "upscaler version names could not be queried (code {code})"
-        ));
-    }
-    let mut offered = Vec::new();
-    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
-        if !name.is_null() {
-            // SAFETY: NUL-terminated name owned by the SDK.
-            let name = unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned();
-            offered.push((id, name));
-        }
-    }
-    choose(offered)
-}
-
-/// The patch number of an FSR 3.1 provider's name (`3.1.5` → 5); `None` for
-/// any other version (`3.10.0`, `2.3.4`, `4.1.2`).
-fn fsr_3_1_patch(name: &str) -> Option<u32> {
-    let patch = name.strip_prefix("3.1.")?;
-    let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    patch[..digits].parse().ok()
-}
-
-/// The provider to ask for, of those the SDK offers for the adapter: FSR
-/// 4.1.2 where there is one, otherwise the newest FSR 3.1 (which runs on any
-/// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
-fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
-    if let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
-        return Ok(offered.into_iter().nth(at).unwrap());
-    }
-    let newest = offered
+    // SAFETY: as above, with room for `count` ids and names.
+    unsafe { (host.query)(null_mut(), &mut query.header) };
+    Ok(ids
         .iter()
-        .enumerate()
-        .filter_map(|(at, (_, name))| fsr_3_1_patch(name).map(|patch| (patch, at)))
-        .max_by_key(|&(patch, _)| patch);
-    match newest {
-        Some((_, at)) => Ok(offered.into_iter().nth(at).unwrap()),
-        None => {
-            let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
-            Err(format!(
-                "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {}); run without -Fsr4K (VICTORY_FSR_4K)",
-                if names.is_empty() { "nothing".into() } else { names.join(", ") }
-            ))
-        }
-    }
+        .zip(&names)
+        .filter(|(_, n)| !n.is_null())
+        // SAFETY: NUL-terminated names the DLL keeps.
+        .map(|(&id, &n)| (id, unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned()))
+        .collect())
+}
+
+/// Puts `asked`, version `id`, right after our backend in a create chain.
+fn chain_version(backend: &mut Backend, asked: &mut OverrideVersion, id: u64) {
+    asked.id = id;
+    asked.header.kind = OVERRIDE_VERSION;
+    asked.header.next = backend.header.next;
+    backend.header.next = &raw mut asked.header;
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -439,26 +460,31 @@ extern "C" fn ffxCreateContext(
         return NO_PROVIDER;
     }
     // SAFETY: an upscaler description, by its type.
-    let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
-    let mut backend = Box::new(Backend {
+    let mut upscale = unsafe { desc.cast::<CreateUpscale>().read() };
+    let mut backend = Backend {
         header: Header {
             kind: HOST_BACKEND,
             next: null_mut(),
         },
         device: host.device.as_raw(),
-    });
+    };
     link(&mut upscale, &mut backend);
-    let mut requested = Box::new(OverrideVersion {
+    // The version asked for, after our backend ([`wanted_version`]).
+    let mut version_asked = OverrideVersion {
         header: Header {
             kind: OVERRIDE_VERSION,
-            next: backend.header.next,
+            next: null_mut(),
         },
-        id: host.provider_id,
-    });
-    backend.header.next = &raw mut requested.header;
+        id: 0,
+    };
+    if let Some((id, _)) = &host.version {
+        chain_version(&mut backend, &mut version_asked, *id);
+    }
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
     if code != OK {
+        // SAFETY: the title passes its context slot.
+        unsafe { no_context(context) };
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
     }
@@ -471,25 +497,14 @@ extern "C" fn ffxCreateContext(
         name: null(),
     };
     // SAFETY: a provider query on the context just made.
-    let query_code = unsafe { (host.query)(context, &mut version.header) };
+    unsafe { (host.query)(context, &mut version.header) };
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
-    if query_code != OK
-        || version.id != host.provider_id
-        || name.as_deref() != Some(host.provider_name.as_str())
-    {
-        tracing::warn!(
-            query_code,
-            provider = name.as_deref().unwrap_or("?"),
-            requested = host.provider_name,
-            "FidelityFX created a different provider than the one requested"
-        );
-        // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
-        return NO_PROVIDER;
-    }
-    // SAFETY: a successful SDK creation wrote an opaque context into this slot.
+    victory_gpu::external::note_upscaler(
+        name.as_deref().unwrap_or("?"),
+        f64::from(upscale.max_render[0]) / f64::from(upscale.max_output[0].max(1)),
+    );
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),
@@ -498,63 +513,76 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
-    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        unsafe { *context } as usize,
-        Arc::new(Context {
-            live: Mutex::new(true),
-            first_dispatch: std::sync::Once::new(),
-            creation: CreateChain {
-                description: upscale,
-                _backend: backend,
-                _version: requested,
-            },
-        }),
-    );
+    // SAFETY: a successful create wrote the context.
+    context_flags(|f| f.insert(unsafe { *context } as usize, upscale.flags));
     OK
 }
 
+/// The creation flags of each upscaler context, for frame generation's
+/// (diagnostics).
+fn context_flags<R>(f: impl FnOnce(&mut std::collections::HashMap<usize, u32>) -> R) -> R {
+    static FLAGS: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> = std::sync::Mutex::new(None);
+    f(FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+/// Empties the slot after a refused create. The title looks at no code: what
+/// it calls next must find no context.
+///
+/// # Safety
+/// `context` is null or writable.
+unsafe fn no_context(context: *mut *mut c_void) {
+    if !context.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *context = null_mut() };
+    }
+}
+
+/// Whether the title's context slot holds a context. A create that failed left
+/// none, the title calls on all the same, and the host reads through it.
+fn made(context: *mut *mut c_void) -> bool {
+    // SAFETY: the title passes its context slot, or null.
+    !context.is_null() && !unsafe { *context }.is_null()
+}
+
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
-    };
-    if context.is_null() {
+    if !made(context) {
         return PARAMETER;
     }
-    // SAFETY: the title passes its context. Capture its value before destroy clears it.
-    let handle = unsafe { *context } as usize;
-    let ctx = CONTEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned();
-    let Some(ctx) = ctx else { return PARAMETER };
-    let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
-    if !*live {
-        return PARAMETER;
-    }
-    // The guest releases a context after submitting its frames. The host
-    // may still be executing their lists, even after guest Execute returns.
-    victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
-    if code == OK {
-        *live = false;
-        let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
-        // A concurrent Create may already have reused the released SDK address.
-        if contexts
-            .get(&handle)
-            .is_some_and(|current| Arc::ptr_eq(current, &ctx))
-        {
-            contexts.remove(&handle);
-        }
-    }
-    code
+    // SAFETY: the title passes its context slot.
+    context_flags(|f| f.remove(&(unsafe { *context } as usize)));
+    // SAFETY: the title passes its context.
+    HOST.get()
+        .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
 }
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let Some(host) = HOST.get() else {
+        return NO_PROVIDER;
+    };
+    let Some(context) = context_for(context, desc) else {
+        return PARAMETER;
+    };
     // SAFETY: the title passes its context and descriptions.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
+    unsafe { (host.configure)(context, desc) }
+}
+
+/// The context slot to give the host for a query or a setting: the title's;
+/// without a context none, for the kinds that need none, else not at all.
+fn context_for(context: *mut *mut c_void, desc: *const Header) -> Option<*mut *mut c_void> {
+    if desc.is_null() {
+        return None;
+    }
+    if made(context) {
+        return Some(context);
+    }
+    // SAFETY: the title passes a description.
+    let kind = unsafe { (*desc).kind };
+    if matches!(kind, GLOBAL_DEBUG | UPSCALE_RATIO | RENDER_SIZE) {
+        return Some(null_mut());
+    }
+    once!(warn, kind = format_args!("{kind:#x}"), "FidelityFX: a call without a context (its create was refused); it did not run");
+    None
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -566,27 +594,75 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
-    // Substitute the native device; the SDK returns values through the
-    // title's original output pointers in both request structures.
-    if kind == GET_VERSIONS {
-        let mut query = unsafe { *desc.cast::<GetVersions>() };
-        query.device = host.device.as_raw();
-        return unsafe { (host.query)(context, &mut query.header) };
-    }
-    if kind == MEMORY_USAGE_WITH_DEVICE {
-        let mut query = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
-        query.device = host.device.as_raw();
-        return unsafe { (host.query)(context, &mut query.header) };
-    }
-    // SAFETY: as above.
-    let code = unsafe { (host.query)(context, desc) };
-    if kind == GET_RENDER_RESOLUTION && code != OK {
-        tracing::warn!(
-            code,
-            "FidelityFX provider refused the render-resolution query"
+    // These carry the console device.
+    if kind == GET_VERSIONS || kind == MEMORY_USAGE_WITH_DEVICE {
+        once!(
+            warn,
+            kind = format_args!("{kind:#x}"),
+            "FidelityFX: a query naming a device was refused"
         );
+        return PARAMETER;
+    }
+    // The title uses the answers of these two whatever the return code says.
+    if kind == JITTER_PHASES || kind == JITTER_OFFSET {
+        // SAFETY: the title passes its context slot.
+        let ask = |desc| if made(context) { unsafe { (host.query)(context, desc) } } else { PARAMETER };
+        // SAFETY: the title's query, by its type.
+        return unsafe { answer_jitter(desc, ask) };
+    }
+    let Some(context) = context_for(context, desc) else {
+        return PARAMETER;
+    };
+    // SAFETY: the title passes its context and descriptions.
+    unsafe { (host.query)(context, desc) }
+}
+
+/// Answers a jitter query with `ask` (the host); if that fails, as FidelityFX
+/// would. The code is the host's.
+///
+/// # Safety
+/// `desc` is a jitter query whose result pointers are null or writable.
+unsafe fn answer_jitter(desc: *mut Header, ask: impl FnOnce(*mut Header) -> u32) -> u32 {
+    // SAFETY: the caller's promise, also for what follows.
+    if unsafe { (*desc).kind } == JITTER_PHASES {
+        let (slot, render, output) = unsafe {
+            let q = &*desc.cast::<JitterPhases>();
+            (q.count, q.render_width, q.output_width)
+        };
+        if slot.is_null() {
+            return PARAMETER;
+        }
+        // What was there before is no answer of the host's.
+        unsafe { *slot = 0 };
+        let code = ask(desc);
+        let count = unsafe { &mut *slot };
+        let host_said = *count;
+        if settle_phases(code, count, render, output) {
+            once!(info, count = *count, render, output, "FidelityFX: jitter phases");
+        } else {
+            once!(warn, code, host_said, used = *count, render, output, "FidelityFX: the host gave no jitter phase count; ours is used");
+        }
+        return code;
+    }
+    let code = ask(desc);
+    if code != OK {
+        let q = unsafe { &*desc.cast::<JitterOffset>() };
+        let [x, y] = jitter(q.index, q.phases);
+        if !q.x.is_null() {
+            unsafe { *q.x = x };
+        }
+        if !q.y.is_null() {
+            unsafe { *q.y = y };
+        }
+        once!(warn, code, "FidelityFX: the host gave no jitter offset; ours is used");
     }
     code
+}
+
+/// A description as the host takes it: its header's address, with all of it
+/// behind.
+fn whole(dispatch: &mut DispatchUpscale) -> *mut Header {
+    std::ptr::from_mut(dispatch).cast()
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -606,148 +682,100 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         );
         return UNKNOWN_TYPE;
     }
+    if !made(context) {
+        once!(warn, "FidelityFX: an upscaling without a context (its create was refused); it did not run");
+        return PARAMETER;
+    }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
-    if context.is_null() {
-        once!(warn, "FidelityFX dispatch arrived without a context");
-        return PARAMETER;
-    }
-    if let Some(index) = [0, 1, 2, 6]
-        .into_iter()
-        .find(|&i| dispatch.resources[i].resource.is_null())
-    {
-        once!(
-            warn,
-            index,
-            "FidelityFX dispatch is missing a required texture"
-        );
-        return PARAMETER;
-    }
-    // SAFETY: the title passes the same opaque context slot as for creation.
-    let handle = unsafe { *context } as usize;
-    let ctx = CONTEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned();
-    let Some(ctx) = ctx else {
-        once!(
-            warn,
-            "FidelityFX dispatch referenced an unregistered context"
-        );
-        return PARAMETER;
+    let title_list = dispatch.list.cast::<Object>().cast_const();
+    // The host list as the title's calls so far left it: with `VICTORY_THIN`
+    // they are translated now, on this thread (`victory_gpu::external::
+    // on_host_list`); without that the color had no host copy at the call and
+    // the upscaling never ran (a black screen).
+    let run = move |list: *const Object| -> u32 {
+        // Depth and motion as the title names them, for frame generation.
+        let title = dispatch;
+        // Alive for the call (the list holds them too).
+        let mut textures = Vec::new();
+        for (index, r) in dispatch
+            .resources
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, r)| !r.resource.is_null())
+        {
+            let wanted = host_state(r.state);
+            let found = wanted.and_then(|w| victory_gpu::external::host_texture(list, r.resource.cast::<Object>(), w));
+            let texture = found.clone().filter(|&(_, state)| Some(state) == wanted);
+            let Some((texture, _)) = texture else {
+                // Which of the dispatch's resources (0 color, 1 depth, 2 motion
+                // vectors, then exposure, reactive, transparency, output), and
+                // whether it has no host copy or one that cannot take the state.
+                once!(
+                    warn,
+                    state = r.state,
+                    index,
+                    wanted = ?wanted,
+                    host = ?found.as_ref().map(|(t, state)| (state, unsafe { t.GetDesc() }.Flags.0, unsafe { t.GetDesc() }.Format.0)),
+                    "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
+                );
+                return PARAMETER;
+            };
+            r.resource = texture.as_raw();
+            textures.push(texture);
+        }
+        once!(info, formats = ?textures.iter().map(|t| {
+            // SAFETY: a live texture.
+            unsafe { t.GetDesc() }.Format.0
+        }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+        let code = victory_gpu::external::record(list, |host_list| {
+            dispatch.list = host_list.as_raw();
+            // SAFETY: the PC dispatch on host objects; the context is the host's.
+            // (The whole description: a closure that names one field has that
+            // field alone, and the host would read past it.)
+            unsafe { (host.dispatch)(context, whole(&mut dispatch)) }
+        })
+        .unwrap_or(PARAMETER);
+        if code == OK && !context.is_null() {
+            // SAFETY: the title passes its context slot.
+            let flags = context_flags(|f| f.get(&(unsafe { *context } as usize)).copied()).unwrap_or(0);
+            let (depth, motion) = (title.resources[1], title.resources[2]);
+            if !depth.resource.is_null() && !motion.resource.is_null() {
+                let frame = frame_inputs(&title, flags);
+                once!(info, result = code, render = ?frame.render, "FidelityFX: first successful host upscale");
+                victory_gpu::external::frame_generation_inputs(
+                    list,
+                    depth.resource.cast::<Object>().cast_const(),
+                    motion.resource.cast::<Object>().cast_const(),
+                    frame,
+                );
+            }
+        }
+        code
     };
-    let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
-    if !*live {
-        return PARAMETER;
-    }
-    let create = &ctx.creation.description;
-    let Some(output_size) = dispatch_output(
-        dispatch.render_size,
-        dispatch.upscale_size,
-        create.max_render,
-        create.max_output,
-    ) else {
-        once!(warn, render = ?dispatch.render_size, output = ?dispatch.upscale_size,
-            max_render = ?create.max_render, max_output = ?create.max_output,
-            "FidelityFX rejected dispatch dimensions outside the context's allocations");
-        return PARAMETER;
-    };
-    let list = dispatch.list.cast::<Object>().cast_const();
-    victory_gpu::external::record(list, |list| {
-        record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
-    })
-    .unwrap_or_else(|| {
-        once!(
-            warn,
-            "FidelityFX could not record to the title command list"
-        );
+    victory_gpu::external::on_host_list(title_list, run).unwrap_or_else(|| {
+        once!(warn, "FidelityFX: the title's list has no host list; the upscaling did not run");
         PARAMETER
     })
 }
 
-fn record_dispatch(
-    list: &victory_gpu::external::Recording<'_>,
-    host: &Host,
-    context: *mut *mut c_void,
-    ctx: &Context,
-    dispatch: &mut DispatchUpscale,
-    output_size: [u32; 2],
-) -> u32 {
-    let output = dispatch.resources[6].resource.cast::<Object>();
-    // Alive for the call (the list holds them too).
-    let mut textures = Vec::new();
-    let mut backing_extents = [None; 7];
-    for (index, r) in dispatch.resources.iter_mut().enumerate() {
-        if r.resource.is_null() {
-            continue;
-        }
-        if index < 6 && list.prepare_input(r.resource.cast::<Object>()).is_none() {
-            once!(
-                warn,
-                index,
-                "FidelityFX input could not be prepared on the title command list"
-            );
-            return PARAMETER;
-        }
-        let wanted = host_state(r.state);
-        let texture = wanted.and_then(|w| {
-            list.texture(r.resource.cast::<Object>(), w)
-                .filter(|&(_, state)| state == w)
-        });
-        let Some((texture, _)) = texture else {
-            once!(
-                warn,
-                index,
-                state = r.state,
-                "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
-            );
-            return PARAMETER;
-        };
-        let desc = unsafe { texture.GetDesc() };
-        backing_extents[index] = Some((desc.Width, desc.Height));
-        let needed = minimum_extent(
-            index,
-            ctx.creation.description.flags,
-            dispatch.render_size,
-            output_size,
-        );
-        if desc.Width < u64::from(needed[0]) || desc.Height < needed[1] {
-            once!(
-                warn,
-                index,
-                ?needed,
-                width = desc.Width,
-                height = desc.Height,
-                "FidelityFX resource cannot cover the active dispatch rectangle"
-            );
-            return PARAMETER;
-        }
-        r.resource = texture.as_raw();
-        textures.push(texture);
+/// What frame generation needs of an upscaling (`rest` in the order of
+/// `ffxDispatchDescUpscale`: jitter, motion-vector scale, render size,
+/// output size, sharpening, sharpness, frame time, pre-exposure, reset,
+/// camera, flags) and its context's creation `flags`.
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.rest[i]);
+    victory_gpu::external::FrameInputs {
+        render: [d.rest[4], d.rest[5]],
+        jitter: [f(0), f(1)],
+        motion_scale: [f(2), f(3)],
+        frame_time_ms: f(10),
+        reset: d.rest[12] & 0xff != 0,
+        camera: [f(13), f(14), f(15), f(16)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
     }
-    once!(info, formats = ?textures.iter().map(|t| {
-        // SAFETY: a live texture.
-        unsafe { t.GetDesc() }.Format.0
-    }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
-    dispatch.list = list.commands().as_raw();
-    // SAFETY: the PC dispatch on host objects. The context is live and locked.
-    let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
-    if code == OK {
-        victory_gpu::external::output_written(output);
-        ctx.first_dispatch.call_once(|| {
-            tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
-                jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX 4 recorded the title's temporal dispatch");
-        });
-    } else {
-        once!(
-            warn,
-            code,
-            "FidelityFX 4 provider rejected the title dispatch"
-        );
-    }
-    code
 }
 
 pub(crate) fn module() -> HleModule {
@@ -767,47 +795,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validates_logical_rectangles_against_the_current_context() {
-        for display in [[1920, 1080], [2560, 1440], [3840, 2160]] {
-            for divisor in [1.0_f32, 1.5, 1.7, 2.0, 3.0] {
-                let render = display.map(|v| (v as f32 / divisor) as u32);
-                assert_eq!(
-                    dispatch_output(render, display, render, display),
-                    Some(display)
-                );
-                assert_eq!(
-                    dispatch_output(render, [0, 0], render, display),
-                    Some(display)
-                );
-                assert_eq!(minimum_extent(2, 0x29, render, display), render);
-                assert_eq!(minimum_extent(2, 0x2b, render, display), display);
-                assert_eq!(minimum_extent(6, 0x29, render, display), display);
-                assert_eq!(minimum_extent(3, 0x29, render, display), [1, 1]);
-            }
-        }
-        assert_eq!(
-            dispatch_output([0, 720], [0, 0], [1280, 720], [2560, 1440]),
-            None
-        );
-        assert_eq!(
-            dispatch_output([1281, 720], [0, 0], [1280, 720], [2560, 1440]),
-            None
-        );
-        assert_eq!(
-            dispatch_output([1280, 720], [0, 1440], [1280, 720], [2560, 1440]),
-            None
-        );
-        assert_eq!(
-            dispatch_output([1280, 720], [3000, 1440], [1280, 720], [2560, 1440]),
-            None
-        );
-        assert_eq!(
-            dispatch_output([1280, 720], [960, 540], [1280, 720], [2560, 1440]),
-            None
-        );
-    }
 
     fn header(kind: u64, next: *mut Header) -> Header {
         Header { kind, next }
@@ -846,6 +833,154 @@ mod tests {
         assert_eq!(backend.header.next, &raw mut version);
     }
 
+    /// The versions the SDK 2.4 DLL offered on an RX 6950 XT (issue 7): FSR 3
+    /// is picked by its name, not the newest the DLL makes by default.
+    #[test]
+    fn the_version_asked_for_is_picked_by_its_name() {
+        let offered = vec![(41, "4.1.1 *".to_string()), (316, "3.1.6".to_string()), (234, "2.3.4".to_string())];
+        assert_eq!(pick_version(&offered, "3").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "4").map(|v| v.0), Some(41));
+        assert_eq!(pick_version(&offered, "3.1").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "3.1.6").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "4.1.1").map(|v| v.0), Some(41));
+        assert_eq!(pick_version(&offered, "5"), None);
+        // "3" is not "31.0", nor "3" a part of "3.1" asked for.
+        assert_eq!(pick_version(&[(310, "31.0".to_string())], "3"), None);
+        assert_eq!(pick_version(&[(3, "3".to_string())], "3.1"), None);
+    }
+
+    /// The version asked for goes right after our backend, before what the
+    /// title's chain has after it.
+    #[test]
+    fn the_version_asked_for_follows_the_backend() {
+        let mut rest = header(0x1_000b, null_mut());
+        let mut backend = Backend {
+            header: header(HOST_BACKEND, &raw mut rest),
+            device: null_mut(),
+        };
+        let mut asked = OverrideVersion {
+            header: header(0, null_mut()),
+            id: 0,
+        };
+        chain_version(&mut backend, &mut asked, 316);
+        assert_eq!(backend.header.next, &raw mut asked.header);
+        assert_eq!((asked.header.kind, asked.id), (OVERRIDE_VERSION, 316));
+        assert_eq!(asked.header.next, &raw mut rest);
+    }
+
+    /// The launcher's output widths and render scales (a third exact).
+    const OUTPUTS: [u32; 5] = [1280, 1664, 1920, 2560, 3840];
+    const SCALES: [(f32, i32); 5] = [(1.0, 8), (0.6667, 18), (0.5882, 23), (0.5, 32), (1.0 / 3.0, 72)];
+
+    /// The count at each, and never 0 at any sizes.
+    #[test]
+    fn the_phase_count_is_never_0() {
+        for output in OUTPUTS {
+            for (scale, want) in SCALES {
+                let render = (output as f32 * scale) as u32;
+                let got = phase_count(render, output);
+                // The render width is cut to a whole number: a count or so more.
+                assert!((want..=want + 1).contains(&got), "{render} -> {output}: {got}, not {want}");
+            }
+            for render in 0..=3 * output {
+                assert!(phase_count(render, output) >= 1, "{render} -> {output}");
+            }
+        }
+        assert_eq!(phase_count(1280, 3840), 72);
+        assert_eq!(phase_count(0, 1920), 1);
+        assert_eq!(phase_count(1920, 0), 1);
+        assert_eq!(phase_count(u32::MAX, 1), 1);
+        assert!(phase_count(1, u32::MAX) >= 1);
+    }
+
+    fn phases_asked(render: u32, output: u32, before: i32, ask: impl FnOnce(*mut Header) -> u32) -> (u32, i32) {
+        let mut count = before;
+        let mut q = JitterPhases { header: header(JITTER_PHASES, null_mut()), render_width: render, output_width: output, count: &mut count };
+        // SAFETY: a whole query of ours.
+        let code = unsafe { answer_jitter(&raw mut q.header, ask) };
+        (code, count)
+    }
+
+    /// What the host wrote, as a query does.
+    fn wrote(value: i32, code: u32) -> impl FnOnce(*mut Header) -> u32 {
+        move |q| {
+            // SAFETY: the query `phases_asked` made.
+            unsafe { *(*q.cast::<JitterPhases>()).count = value };
+            code
+        }
+    }
+
+    /// The crash: the title's count began at 0, a refused query left it there.
+    #[test]
+    fn the_title_never_gets_a_phase_count_it_cannot_divide_by() {
+        // The host's answer is kept, whatever the formula says.
+        assert_eq!(phases_asked(960, 1920, 0, wrote(32, OK)), (OK, 32));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(7, OK)), (OK, 7));
+        // Refused and not written; an old value is no answer either.
+        assert_eq!(phases_asked(960, 1920, 0, |_| PARAMETER), (PARAMETER, 32));
+        assert_eq!(phases_asked(960, 1920, 5, |_| OK), (OK, 32));
+        assert_eq!(phases_asked(640, 1920, 5, |_| PARAMETER), (PARAMETER, 72));
+        // Written, but 0, negative, or with a failure.
+        assert_eq!(phases_asked(853, 2560, 0, wrote(0, OK)), (OK, 72));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(-3, OK)), (OK, 32));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(9, PARAMETER)), (PARAMETER, 32));
+    }
+
+    /// Without a context only what needs none goes to the host.
+    #[test]
+    fn no_context_is_never_read_through() {
+        let (mut none, mut one): (*mut c_void, *mut c_void) = (null_mut(), std::ptr::dangling_mut());
+        for kind in [GLOBAL_DEBUG, UPSCALE_RATIO, RENDER_SIZE] {
+            let h = header(kind, null_mut());
+            assert_eq!(context_for(&mut none, &h), Some(null_mut()));
+            assert_eq!(context_for(null_mut(), &h), Some(null_mut()));
+            assert_eq!(context_for(&mut one, &h), Some(&raw mut one));
+        }
+        for kind in [0, 2, GET_PROVIDER_VERSION, 0x1_0008, 0x1_000a] {
+            let h = header(kind, null_mut());
+            assert_eq!(context_for(&mut none, &h), None, "{kind:#x}");
+            assert_eq!(context_for(null_mut(), &h), None, "{kind:#x}");
+            assert_eq!(context_for(&mut one, &h), Some(&raw mut one));
+        }
+        assert_eq!(context_for(&mut one, null()), None);
+        // After a refused create, whatever the slot held.
+        // SAFETY: a slot of ours, and none.
+        unsafe {
+            no_context(null_mut());
+            no_context(&mut one);
+        }
+        assert!(!made(&mut one) && !made(null_mut()));
+    }
+
+    /// The offsets are FidelityFX's, inside half a pixel, for any index.
+    #[test]
+    fn a_refused_jitter_offset_is_answered() {
+        assert_eq!(jitter(0, 8), [0.0, 1.0 / 3.0 - 0.5]);
+        assert_eq!(jitter(1, 8)[0], -0.25);
+        assert_eq!(jitter(8, 8), jitter(0, 8));
+        for phases in [0, 1, 8, 72, -1] {
+            for index in [-5, 0, 1, 71, i32::MAX] {
+                assert!(jitter(index, phases).iter().all(|v| v.abs() <= 0.5));
+            }
+        }
+        let (mut x, mut y) = (f32::NAN, f32::NAN);
+        let mut q = JitterOffset { header: header(JITTER_OFFSET, null_mut()), index: 1, phases: 32, x: &mut x, y: &mut y };
+        // SAFETY: a whole query of ours.
+        assert_eq!(unsafe { answer_jitter(&raw mut q.header, |_| PARAMETER) }, PARAMETER);
+        assert_eq!([x, y], jitter(1, 32));
+        // The host's are kept.
+        let ask = |q: *mut Header| {
+            // SAFETY: the query below.
+            unsafe { *(*q.cast::<JitterOffset>()).x = 0.125 };
+            OK
+        };
+        (x, y) = (0.0, 0.0);
+        let mut q = JitterOffset { header: header(JITTER_OFFSET, null_mut()), index: 1, phases: 32, x: &mut x, y: &mut y };
+        // SAFETY: as above.
+        assert_eq!(unsafe { answer_jitter(&raw mut q.header, ask) }, OK);
+        assert_eq!([x, y], [0.125, 0.0]);
+    }
+
     /// Without the PC build the title's own DLL serves its imports.
     #[test]
     fn without_the_dll_the_titles_own_runs() {
@@ -863,28 +998,27 @@ mod tests {
         );
     }
 
-    fn offered(names: &[&str]) -> Vec<(u64, String)> {
-        names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
-    }
-
-    /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
-    /// is what a card without FSR 4 is offered; with neither, said so.
+    /// Frame generation reads the upscale's constants from their places in
+    /// the description.
+    #[cfg(feature = "diagnostics")]
     #[test]
-    fn the_provider_is_4_1_2_or_else_the_newest_3_1() {
-        assert_eq!(choose(offered(&["3.1.5", "4.1.2", "2.3.4"])), Ok((2, "4.1.2".into())));
-        assert_eq!(choose(offered(&["4.1.2 (ML)", "3.1.5"])), Ok((1, "4.1.2 (ML)".into())));
-        assert_eq!(choose(offered(&["2.3.4", "3.1.4", "3.1.5"])), Ok((3, "3.1.5".into())));
-        assert_eq!(choose(offered(&["3.1.10", "3.1.9"])), Ok((1, "3.1.10".into())));
-        // Other versions are not taken for either.
-        assert_eq!(choose(offered(&["4.1.20", "3.1.5", "3.10.0"])), Ok((2, "3.1.5".into())));
-        let none = choose(offered(&["2.3.4", "4.0.3"])).unwrap_err();
-        assert!(none.contains("2.3.4, 4.0.3") && none.contains("-Fsr4K"), "{none}");
-        assert!(choose(Vec::new()).unwrap_err().contains("nothing"));
-        assert_eq!(fsr_3_1_patch("3.1.5"), Some(5));
-        assert_eq!(fsr_3_1_patch("3.1.5-beta"), Some(5));
-        assert_eq!(fsr_3_1_patch("3.1."), None);
-        assert_eq!(fsr_3_1_patch("3.10.0"), None);
-        assert_eq!(fsr_3_1_patch("4.1.2"), None);
+    fn frame_generation_reads_the_upscales_constants() {
+        let mut rest = [0u32; 18];
+        let floats = [(0, 0.25f32), (1, -0.5), (2, 1920.0), (3, 1080.0), (10, 33.3), (13, 0.1), (14, 1000.0), (15, 1.2), (16, 1.0)];
+        for (i, v) in floats {
+            rest[i] = v.to_bits();
+        }
+        (rest[4], rest[5], rest[12]) = (1920, 1080, 1);
+        let mut resources = [Resource { resource: null_mut(), description: [0; 8], state: 0 }; 7];
+        resources[1].description[1] = 7;
+        resources[2].description[1] = 9;
+        let d = DispatchUpscale { header: header(DISPATCH_UPSCALE, null_mut()), list: null_mut(), resources, rest };
+        let f = frame_inputs(&d, 0x29);
+        assert_eq!(f.render, [1920, 1080]);
+        assert_eq!((f.jitter, f.motion_scale), ([0.25, -0.5], [1920.0, 1080.0]));
+        assert_eq!((f.frame_time_ms, f.reset, f.flags), (33.3, true, 0x29));
+        assert_eq!(f.camera, [0.1, 1000.0, 1.2, 1.0]);
+        assert_eq!((f.depth_desc[1], f.motion_desc[1]), (7, 9));
     }
 
     #[test]

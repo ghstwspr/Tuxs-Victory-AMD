@@ -20,14 +20,14 @@ cd "$ROOT"
 
 echo "[tuxs-victory] Building bin=victory profile=${PROFILE} features=${FEATURES} target-cpu=${CPU}"
 if [[ "$PROFILE" == "release" ]]; then
-  RUSTFLAGS="-C target-cpu=${CPU}" cargo build \
+  RUSTFLAGS="-C target-cpu=${CPU} -C lto=thin" cargo build \
     --release \
     --features "${FEATURES}" \
     --target x86_64-pc-windows-gnu \
     --bin victory
   OUT="target/x86_64-pc-windows-gnu/release/victory.exe"
 else
-  RUSTFLAGS="-C target-cpu=${CPU}" cargo build \
+  RUSTFLAGS="-C target-cpu=${CPU} -C lto=thin" cargo build \
     --profile "${PROFILE}" \
     --features "${FEATURES}" \
     --target x86_64-pc-windows-gnu \

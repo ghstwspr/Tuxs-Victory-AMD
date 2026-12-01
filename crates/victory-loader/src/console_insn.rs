@@ -141,9 +141,153 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Whether SSE4a `extrq` / `insertq` with immediate length and index are replaced the first
+/// time they fault by a jump to the same operation in SSE2 ([`sse4a_stub`]). On by default;
+/// `VICTORY_PATCH_SSE4A=0` emulates each time.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// `op xmm(reg), xmm(rm)` with `prefix`.
+fn xmm_rr(prefix: u8, op: &[u8], reg: u8, rm: u8) -> Vec<u8> {
+    let rex = 0x40 | (reg >> 3 & 1) << 2 | (rm >> 3 & 1);
+    let mut code = vec![prefix];
+    if rex != 0x40 {
+        code.push(rex);
+    }
+    code.push(0x0f);
+    code.extend(op);
+    code.push(0xc0 | (reg & 7) << 3 | (rm & 7));
+    code
+}
+
+/// `op xmm(reg), [rsp]` with `prefix`.
+fn xmm_rsp(prefix: u8, op: u8, reg: u8) -> Vec<u8> {
+    let mut code = vec![prefix];
+    if reg >= 8 {
+        code.push(0x44);
+    }
+    code.extend([0x0f, op, 0x04 | (reg & 7) << 3, 0x24]);
+    code
+}
+
+/// SSE4a `extrq` / `insertq` with immediate length and index as SSE2 code at `stub`, then a
+/// jump back past the `len` bytes of the instruction at `at`: the low quadword as
+/// [`decode::extrq`] / [`decode::insertq`] give it, the high one zeroed, as the emulation does.
+/// Registers other than the destination and the flags come out unchanged (`insertq` borrows a
+/// third XMM register, kept on the stack meanwhile).
+fn sse4a_stub(at: usize, len: usize, what: ConsoleOnly, stub: usize) -> Option<Vec<u8>> {
+    let ones = |l: u8| match l & 63 {
+        0 => u64::MAX,
+        l => (1u64 << l) - 1,
+    };
+    let mut fix = Vec::new();
+    let mut code = Vec::new();
+    let pand_const = |code: &mut Vec<u8>, fix: &mut Vec<(usize, usize)>, reg: u8, k: usize| {
+        code.push(0x66);
+        if reg >= 8 {
+            code.push(0x44);
+        }
+        code.extend([0x0f, 0xdb, 0x05 | (reg & 7) << 3, 0, 0, 0, 0]);
+        fix.push((code.len(), k));
+    };
+    let consts: Vec<u64> = match what {
+        ConsoleOnly::Extrq { dst, src: None, len: l, idx } => {
+            let mut shift = xmm_rr(0x66, &[0x73], 2, dst); // psrlq dst, idx
+            shift.push(idx & 63);
+            code.extend(shift);
+            pand_const(&mut code, &mut fix, dst, 0);
+            vec![ones(l)]
+        }
+        ConsoleOnly::Insertq { dst, src, reg: false, len: l, idx } => {
+            let idx = idx & 63;
+            let field = ones(l) << idx;
+            let t = (0..16).find(|&r| r != dst && r != src)?;
+            code.extend([0x48, 0x8d, 0x64, 0x24, 0xf0]); // lea rsp, [rsp - 16]
+            code.extend(xmm_rsp(0xf3, 0x7f, t)); // movdqu [rsp], t
+            code.extend(xmm_rr(0x66, &[0x6f], t, src)); // movdqa t, src
+            pand_const(&mut code, &mut fix, t, 0);
+            let mut shift = xmm_rr(0x66, &[0x73], 6, t); // psllq t, idx
+            shift.push(idx);
+            code.extend(shift);
+            pand_const(&mut code, &mut fix, dst, 1);
+            code.extend(xmm_rr(0x66, &[0xeb], dst, t)); // por dst, t
+            code.extend(xmm_rsp(0xf3, 0x6f, t)); // movdqu t, [rsp]
+            code.extend([0x48, 0x8d, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16]
+            vec![ones(l), !field]
+        }
+        _ => return None,
+    };
+    code.extend(jump(stub + code.len(), at + len)?);
+    // 16-byte align constants for legacy SSE `pand xmm, m128`.
+    code.resize(code.len().next_multiple_of(16), 0xcc);
+    let base = code.len();
+    for c in &consts {
+        code.extend(c.to_le_bytes());
+        code.extend(0u64.to_le_bytes());
+    }
+    for (end, k) in fix {
+        let rel = i32::try_from(base + 16 * k - end).ok()?;
+        code[end - 4..end].copy_from_slice(&rel.to_le_bytes());
+    }
+    Some(code)
+}
+
+/// Replaces the first 5 bytes of the SSE4a instruction at `at` (length `5..=16`)
+/// with an atomic `jmp rel32` to its [`sse4a_stub`].
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped.
+unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> bool {
+    let len = code.len();
+    if !(5..=16).contains(&len) || (at & 15) + 5 > 16 {
+        return false;
+    }
+    if sse4a_stub(at, len, what, at).is_none() {
+        return false;
+    }
+    let Some(stub) = put_stub(at, |stub| sse4a_stub(at, len, what, stub)) else {
+        return false;
+    };
+    let Some(jump) = jump(at, stub) else {
+        return false;
+    };
+    let was: [u8; 5] = code[..5].try_into().unwrap();
+    // SAFETY: the title's code, where the instruction just faulted; the stub
+    // performs the same operation and returns to `at + len`.
+    unsafe { patch::<5>(at, was, jump) }
+}
+
+/// Room for stubs near the title's code: every region we reserved, with the
+/// bytes used in it. A region out of `jmp rel32` reach for a later `at` is
+/// kept for code already jumping to it, and a new region is reserved near `at`.
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
+
+/// Writes the stub `body` builds for its address into a [`STUBS`] region within
+/// reach of a `jmp rel32` at `at` (reserving a new region when needed).
+fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<usize> {
+    let reach = |place: usize| jump(at, place).is_some() && jump(at, place + STUBS_LEN).is_some();
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let room = match stubs.iter().position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN) {
+        Some(i) => i,
+        None => {
+            stubs.push((near(at)?, 0));
+            stubs.len() - 1
+        }
+    };
+    let (place, used) = &mut stubs[room];
+    let stub = *place + *used;
+    let body = body(stub)?;
+    if *used + body.len() > STUBS_LEN {
+        return None;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet.
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+    *used += body.len().next_multiple_of(16);
+    Some(stub)
+}
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
 pub(crate) fn near(at: usize) -> Option<usize> {
@@ -163,30 +307,50 @@ pub(crate) fn near(at: usize) -> Option<usize> {
 ///
 /// # Safety
 /// `at` is in the title's code, which stays mapped.
+/// Zeroes the 64-byte line at `line` with ordinary stores when [`writable`]
+/// refused a committed or reserved page (e.g. a `PAGE_READONLY` write-watch
+/// guard placed by `victory-gpu::watch`). The ordinary store triggers an AV
+/// that the write-watch VEH opens cleanly instead of leaving `CLZERO`'s
+/// `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) unhandled on Intel CPUs.
+/// Returns `false` without touching free memory.
+///
+/// # Safety
+/// The title owns the line, as it owns the line of the instruction being emulated.
+unsafe fn zero_through_fault(line: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let found = unsafe { VirtualQuery(line as *const _, &mut m, size_of_val(&m)) } != 0;
+    ASKED.fetch_add(1, Relaxed);
+    if !found || (m.State != MEM_COMMIT && m.State != MEM_RESERVE) {
+        return false;
+    }
+    let words = line as *mut u64;
+    for i in 0..8 {
+        // SAFETY: see contract; write-watch VEH resolves guarded pages.
+        unsafe { words.add(i).write_volatile(0) };
+    }
+    true
+}
+
 unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
+    let cmp = [x, y, z];
+    // Verify the loop form before reserving any stub region.
+    if (at & 15) + 5 > 16 || clzero_stub(at, at, cmp).is_none() {
+        return false;
     }
-    let Some((place, used)) = stubs.as_mut() else {
+    let Some(stub) = put_stub(at, |stub| clzero_stub(at, stub, cmp)) else {
         return false;
     };
-    let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
+    let Some(jump) = jump(at, stub) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
-    }
+    // SAFETY: the title's code, where the loop's first instruction just faulted.
+    unsafe { patch(at, [a, b, c, d, e], jump) }
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
@@ -424,6 +588,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if what != ConsoleOnly::Ud2 {
         sites::count(rip, what);
     }
+    let code_len = len;
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
@@ -457,11 +622,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);
             let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
-            if !writable(line, 64) {
-                return 0; // the real instruction faults there too
+            if writable(line, 64) {
+                // SAFETY: the 64-byte line is committed and writable.
+                unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
+            } else if !unsafe { zero_through_fault(line) } {
+                return 0; // free memory: the real instruction faults there too
             }
-            // SAFETY: the 64-byte line is committed and writable.
-            unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
@@ -498,9 +664,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
                 at = to;
             }
-            let done = (at - first) / 64;
+            let mut done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                // First line is not writable (e.g. write-watch PAGE_READONLY guard):
+                // zero that line through a fault so the watch VEH opens it, then
+                // let the loop continue from the next line.
+                if !unsafe { zero_through_fault(first) } {
+                    return 0;
+                }
+                done = 1;
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);
@@ -530,6 +702,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
         ConsoleOnly::Extrq { dst, src, len, idx } => {
+            if src.is_none()
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, &code[..code_len], what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, idx) = match src {
@@ -544,6 +724,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.High = 0;
         }
         ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+            if !reg
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, &code[..code_len], what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];

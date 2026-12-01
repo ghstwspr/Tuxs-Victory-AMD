@@ -14,8 +14,10 @@
 #   TUX_VIEW_THREADS    : Descriptor sync threads (default: 3)
 #   TUX_AMBIENT         : Indirect-lighting stand-in multiplier (default: 1; e.g. 1.5 for brighter interiors)
 #   TUX_HUD             : 1 to enable MangoHud if installed (default: 0)
+#   TUX_FG              : 1 to enable AMD FidelityFX FSR 3.1 Upscaler + FSR 3 Frame Generation (default: 0 / OFF)
 #   VKD3D_CONFIG        : Defaults to no_upload_hvv (recommended with ReBAR)
 set -euo pipefail
+ulimit -c 0
 
 : "${APP_DIR:?Set APP_DIR to your target application directory}"
 : "${VICTORY_EXE:?Set VICTORY_EXE to your built victory.exe path}"
@@ -75,9 +77,18 @@ export VICTORY_KEEP_AHEAD="${TUX_KEEP_AHEAD:-1}"
 export VICTORY_TEXTURE_HASH_EVERY="${TUX_TEXTURE_HASH_EVERY:-64}"
 export VICTORY_WC_NO_BACK="${TUX_WC_NO_BACK:-1}"
 export VICTORY_WAIT_RESIDENT="${TUX_WAIT_RESIDENT:-0}"
-export VICTORY_THIN_THREADS="${TUX_THIN_THREADS:-6}"
-export VICTORY_VIEW_THREADS="${TUX_VIEW_THREADS:-3}"
+export VICTORY_THIN_THREADS="${TUX_THIN_THREADS:-4}"
+export VICTORY_VIEW_THREADS="${TUX_VIEW_THREADS:-2}"
+export VICTORY_ENHANCED_BARRIERS="${TUX_ENHANCED_BARRIERS:-1}"
+export VICTORY_SHADER_OPT="${TUX_SHADER_OPT:-4031}"
 export VICTORY_OUTPUT="${TUX_OUTPUT:-1920x1080}"
+
+if [[ "${TUX_FG:-0}" == "1" ]]; then
+  export VICTORY_FIDELITYFX_FRAMEGEN=1
+  export VICTORY_FSR_VERSION="${TUX_FSR_VERSION:-3}"
+  export VICTORY_FFX_SCALE="${TUX_FFX_SCALE:-0.667}"
+  export VICTORY_FG_VSYNC="${TUX_FG_VSYNC:-1}"
+fi
 
 CMD=("$WINE_BIN" "$VICTORY_EXE" --console "${TUX_CONSOLE:-series-x}" "$APP_DIR" "$@")
 if [[ "${TUX_HUD:-0}" == "1" ]] && command -v mangohud >/dev/null 2>&1; then

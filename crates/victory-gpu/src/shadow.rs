@@ -1801,19 +1801,15 @@ pub(crate) fn snapshot_pool_bytes() -> u64 {
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => {
-            let v = pool.swap_remove(i);
-            SNAPSHOT_POOL_BYTES.fetch_sub(v.capacity() as u64, Ordering::Relaxed);
-            v
-        }
-        None => Vec::with_capacity(n),
+    // `pool` is kept sorted descending by capacity; `pos - 1` is the smallest
+    // buffer with `capacity() >= n`.
+    let pos = pool.partition_point(|v| v.capacity() >= n);
+    let mut v = if pos > 0 && pool[pos - 1].capacity() <= most {
+        let v = pool.remove(pos - 1);
+        SNAPSHOT_POOL_BYTES.fetch_sub(v.capacity() as u64, Ordering::Relaxed);
+        v
+    } else {
+        Vec::with_capacity(n)
     };
     v.clear();
     v
@@ -1839,8 +1835,9 @@ fn snapshots_kept() -> usize {
 fn give_back(v: Vec<u8>) {
     let limit = snapshot_pool_limit();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let cap = v.capacity();
+    let pos = pool.partition_point(|x| x.capacity() > cap);
+    pool.insert(pos, v);
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         let cap = v.capacity();
@@ -1851,7 +1848,7 @@ fn give_back(v: Vec<u8>) {
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    let gone = if kept < pool.len() { pool.split_off(kept) } else { Vec::new() };
     SNAPSHOT_POOL_BYTES.store(total as u64, Ordering::Relaxed);
     drop(pool);
     drop(gone);
@@ -2370,51 +2367,16 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<Part> = Vec::new();
-    let mut bytes = 0;
-    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if group.is_empty() {
-            return;
-        }
-        let found = found.clone();
-        jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
-            }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-        }));
-    };
+    // A job's part of a scan: `(data, before, start, from, to, which)`.
+    // Groups are formed in strict `(which, offset)` order so merging group
+    // outputs in group index order preserves per-scan piece order with no sort.
+    type Part = (usize, usize, usize, usize, usize, usize);
     let count = scans.len();
+    let mut groups: Vec<Vec<Part>> = Vec::new();
+    let mut group: Vec<Part> = Vec::new();
+    let mut bytes = 0usize;
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
+        let mut at = from;
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
@@ -2425,23 +2387,57 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which));
             bytes += next - at;
-            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
+    if !group.is_empty() {
+        groups.push(group);
+    }
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        out[which].extend(pieces);
+    if groups.is_empty() {
+        return out;
+    }
+    let results: Vec<Mutex<Vec<(usize, Vec<(usize, usize)>)>>> =
+        (0..groups.len()).map(|_| Mutex::new(Vec::new())).collect();
+    crate::land::each(groups.len(), &|g| {
+        let parts = &groups[g];
+        let mut mine: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(parts.len());
+        for &(data, before, start, from, to, which) in parts {
+            let mut pieces = Vec::new();
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - (start + at) % PIECE).min(to - at);
+                // SAFETY: inside the copy's mapping and its snapshot
+                // (which holds the copy's bytes at the copy's offsets);
+                // nothing writes either while a submission's results
+                // are compared.
+                let (now, old) = unsafe {
+                    (
+                        std::slice::from_raw_parts((data + at) as *const u8, n),
+                        std::slice::from_raw_parts((before + at) as *const u8, n),
+                    )
+                };
+                if now != old {
+                    pieces.push((at, n));
+                }
+                at += n;
+            }
+            if !pieces.is_empty() {
+                mine.push((which, pieces));
+            }
+        }
+        *results[g].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+    });
+    for cell in results {
+        for (which, pieces) in cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -3968,6 +3964,14 @@ impl Shadow {
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
+    /// Keeps the backing heap of an in-place buffer alive on `list` once per recording.
+    #[inline]
+    pub(crate) fn keep_in_place_heap(&self, list: &HostList) {
+        if let Some((ref heap, _)) = self.place {
+            list.keep(heap);
+        }
+    }
+
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.in_place() {
             // In-place memory is read directly by the GPU (no CPU copy at submit);
@@ -4130,10 +4134,11 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
+        let mut rest = Vec::with_capacity(2);
         for &(a, e) in pending.iter() {
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -4145,7 +4150,10 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
+            if parts.is_empty() {
+                break;
+            }
         }
         pending.push(range);
         self.pending_len.store(pending.len(), Ordering::Release);
@@ -4262,7 +4270,7 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut mask, mut runs, mut was) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
@@ -4274,7 +4282,8 @@ impl Shadow {
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
+                was.clear();
+                was.extend(title.iter().zip(&mask).map(|(now, changed)| now ^ changed));
                 if !runs.is_empty() {
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
                 }
@@ -6455,6 +6464,11 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn buffers_changed() -> u64 {
+    BUFFERS_CHANGED.load(Ordering::Acquire)
+}
 /// How often an existing buffer/window was actually removed or evicted
 /// (NOT incremented on pure additions, so thread-local `ListViews` caches stay
 /// warm across frames until something is truly unregistered or evicted).

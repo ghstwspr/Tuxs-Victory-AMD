@@ -133,12 +133,32 @@ const SHADER_VISIBLE: u32 = 1;
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+#[cfg(windows)]
+static SHADER_HEAPS_LO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(windows)]
+static SHADER_HEAPS_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn update_shader_heaps_bounds(heaps: &[(u64, u64, usize)]) {
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for &(start, end, _) in heaps {
+        lo = lo.min(start);
+        hi = hi.max(end);
+    }
+    SHADER_HEAPS_LO.store(lo, std::sync::atomic::Ordering::Release);
+    SHADER_HEAPS_HI.store(hi, std::sync::atomic::Ordering::Release);
+}
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    if handle < SHADER_HEAPS_LO.load(std::sync::atomic::Ordering::Acquire)
+        || handle >= SHADER_HEAPS_HI.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -460,8 +480,9 @@ pub(crate) fn sync_heaps() {
                 }
             }
         }
-        // The marks' runs are short: more of them a job.
-        let pages_a_job = if port { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
+        // The marks' runs are short: keep ~16 balanced jobs per round instead
+        // of 48 tiny ones so worker scheduling and Mutex/Vec merges stay cheap.
+        let pages_a_job = if port { pages_a_job.max(parts.len().div_ceil(16)) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -470,12 +491,16 @@ pub(crate) fn sync_heaps() {
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        thread_local! {
+            static SYNC_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u32>, Vec<u64>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
+            SYNC_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (page_bytes, changed, bits) = &mut *scratch;
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -491,7 +516,7 @@ pub(crate) fn sync_heaps() {
                     changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
-                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
                     out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
@@ -512,7 +537,7 @@ pub(crate) fn sync_heaps() {
                     // where 2,048 reads in place would fault.
                     let at = std::time::Instant::now();
                     page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    if !crate::host::read_into(from as *const u8, page_bytes) {
                         continue;
                     }
                     out.ns[0] += since(at);
@@ -530,12 +555,12 @@ pub(crate) fn sync_heaps() {
                     let at = std::time::Instant::now();
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
                     out.ns[1] += since(at);
                     records
                 };
                 let at = std::time::Instant::now();
-                for &index in &changed {
+                for &index in changed.iter() {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -586,6 +611,7 @@ pub(crate) fn sync_heaps() {
                     crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                 }
             }
+            });
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
@@ -860,6 +886,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -867,6 +894,31 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Gives back many dynamic slot ranges, taking `SHADER_HEAPS` once and each
+/// host heap's lock once per contiguous run of the same `(heap, id)`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u64, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < slots.len() {
+        let (heap, id) = (slots[i].0, slots[i].1);
+        let mut j = i + 1;
+        while j < slots.len() && slots[j].0 == heap && slots[j].1 == id {
+            j += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(id, slots[i..j].iter().map(|&(_, _, first, n)| (first, n)));
+        }
+        i = j;
     }
 }
 
@@ -911,6 +963,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        update_shader_heaps_bounds(&heaps);
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -1528,6 +1581,8 @@ impl View {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(windows)]
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1556,7 +1611,9 @@ fn wait_for(resource: usize, handle: u64) {
         if !slots.contains(&handle) {
             slots.push(handle);
         }
-        slots.len() > MOST
+        let many = slots.len() > MOST;
+        WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
+        many
     };
     if many {
         // Makes it, and notes it made.
@@ -1579,10 +1636,13 @@ pub(crate) fn make_waiting() {
     }
     let slots: Vec<(usize, u64)> = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        made.iter()
+        let out = made
+            .iter()
             .filter_map(|&resource| Some((resource, waiting.remove(&resource)?)))
             .flat_map(|(resource, handles)| handles.into_iter().map(move |handle| (resource, handle)))
-            .collect()
+            .collect();
+        WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
+        out
     };
     if slots.is_empty() {
         return;
@@ -1636,10 +1696,15 @@ fn record(handle: u64, view: View) {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    if WAITING_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.remove(&resource).is_some() {
+            WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -2047,6 +2112,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        update_shader_heaps_bounds(&heaps);
     }
     #[cfg(not(windows))]
     let _ = visible;

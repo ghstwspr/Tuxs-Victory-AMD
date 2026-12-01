@@ -194,6 +194,8 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// A thread is currently translating a chunk or running an inline host callback.
+    translating: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -233,6 +235,9 @@ impl Recording {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if inner.translating {
+                    return;
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
@@ -240,6 +245,7 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
+                inner.translating = true;
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
@@ -247,6 +253,7 @@ impl Recording {
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
+            inner.translating = false;
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
@@ -257,6 +264,8 @@ impl Recording {
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
+            } else {
+                self.moved.notify_all();
             }
         }
     }
@@ -325,6 +334,56 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+}
+
+/// Translates everything recorded on thin list `this` so far on the calling
+/// thread and runs `f` with the backing host list (used by host-side FidelityFX
+/// upscale dispatches). `None` if `this` has no open recording.
+pub(crate) fn with_back_now<R>(this: This, f: impl FnOnce(This) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: called on the title thread currently recording `this`.
+    let front = unsafe { &mut (*this.cast_mut().cast::<List>()).thin };
+    if front.closed {
+        return None;
+    }
+    let recording = front.recording.clone()?;
+    front.hand_over();
+    let mut inner = held(&recording.inner);
+    while inner.translating {
+        inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+    if inner.back == 0 {
+        inner.back = back_list(recording.kind) as usize;
+    }
+    let back = inner.back as This;
+    inner.translating = true;
+    while let Some(chunk) = inner.chunks.pop_front() {
+        drop(inner);
+        let began = std::time::Instant::now();
+        let (calls, closed) = translate(back, &chunk, || recording.abandoned.load(Acquire));
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        inner = held(&recording.inner);
+        inner.kept.push(chunk);
+        if closed {
+            inner.closed = true;
+        }
+    }
+    drop(inner);
+    let out = f(back);
+    let mut inner = held(&recording.inner);
+    inner.translating = false;
+    inner.scheduled = !inner.chunks.is_empty();
+    let again = inner.scheduled;
+    drop(inner);
+    recording.moved.notify_all();
+    if again {
+        held(&READY).push_back(recording);
+        WORK.notify_one();
+    }
+    Some(out)
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
